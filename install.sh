@@ -12,7 +12,7 @@ set -euo pipefail
 DEB_SLIM_VERSION="1.0.0"
 GITHUB_REPO="gecarlamarie-cmyk/deb-slim"
 DEB_URL="https://github.com/${GITHUB_REPO}/releases/download/v${DEB_SLIM_VERSION}/deb-slim_${DEB_SLIM_VERSION}_amd64.deb"
-DEB_SHA256="9ccb272208d58e51f668bc63ceb8643fb005b0058cfd740e88b1e8a5cda88acd" # À mettre à jour à chaque release GitHub
+DEB_SHA256="07f35949e23dbf3db1ed93db7b749d0980368452e131a888d24cfaa14e50de8a" # À mettre à jour à chaque release GitHub
 
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   echo "ERREUR : exécutez ce script avec sudo ou en root." >&2
