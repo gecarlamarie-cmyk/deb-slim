@@ -23,7 +23,7 @@ deb-slim --version
 ```
 Empreinte SHA256 actuelle du build `deb-slim_1.0.0_amd64.deb` :
 ```text
-8a7d8b609c29fdc8a7b93e459febac740fb777f50c2439b07dc2dfad77a04613
+9ccb272208d58e51f668bc63ceb8643fb005b0058cfd740e88b1e8a5cda88acd
 ```
 
 ## Utilisation Web (`http://localhost:8000`)
@@ -97,6 +97,30 @@ make lint       # Vérifie avec ruff et mypy (si installés)
 make build-deb  # Génère deb-slim/dist/deb-slim_1.0.0_amd64.deb + .sha256
 make clean      # Nettoie build/ et dist/
 ```
+
+Sur une VM Debian 13 (`trixie`) neuve, vous pouvez valider l’installation complète (paquet `.deb`, service `systemd`, CLI, API et protections CSRF/path traversal) avec :
+```bash
+./test_integration.sh
+```
+
+## Release
+
+Pour publier une nouvelle version :
+
+```bash
+# 1. Mettre à jour CHANGELOG.md
+# 2. Incrémenter la version dans deb-slim/deb_slim/version.py,
+#    deb-slim/packaging/DEBIAN/control et install.sh
+# 3. Construire le paquet .deb
+make build-deb
+
+# 4. Créer le tag Git et publier la release GitHub (nécessite gh CLI)
+./release.sh
+
+# 5. Mettre à jour DEB_SHA256 dans install.sh avec la valeur affichée
+```
+
+Consultez [CONTRIBUTING.md](CONTRIBUTING.md) pour contribuer au projet.
 
 ## Licence
 

@@ -1,23 +1,42 @@
 #!/usr/bin/env bash
 # =============================================================================
-# install.sh — Installation sécurisée de deb-slim sur Debian 13 (trixie)
+# install.sh — Installation et désinstallation sécurisées de deb-slim
+#              sur Debian 13 (trixie)
 # Usage :
 #   curl -fsSL https://raw.githubusercontent.com/gecarlamarie-cmyk/deb-slim/main/install.sh | sudo bash
+# Désinstallation :
+#   sudo bash install.sh --uninstall
 # =============================================================================
 set -euo pipefail
 
 DEB_SLIM_VERSION="1.0.0"
 GITHUB_REPO="gecarlamarie-cmyk/deb-slim"
 DEB_URL="https://github.com/${GITHUB_REPO}/releases/download/v${DEB_SLIM_VERSION}/deb-slim_${DEB_SLIM_VERSION}_amd64.deb"
-DEB_SHA256="8a7d8b609c29fdc8a7b93e459febac740fb777f50c2439b07dc2dfad77a04613" # À mettre à jour à chaque release GitHub
-TMP_DIR="$(mktemp -d)"
-DEB_FILE="${TMP_DIR}/deb-slim.deb"
-trap 'rm -rf "${TMP_DIR}"' EXIT
+DEB_SHA256="9ccb272208d58e51f668bc63ceb8643fb005b0058cfd740e88b1e8a5cda88acd" # À mettre à jour à chaque release GitHub
 
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   echo "ERREUR : exécutez ce script avec sudo ou en root." >&2
   exit 1
 fi
+
+# Option de désinstallation propre
+if [ "${1:-}" = "--uninstall" ]; then
+  echo "Arrêt et désactivation de deb-slim.service..."
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl disable --now deb-slim.service 2>/dev/null || true
+  fi
+  echo "Suppression du paquet deb-slim (conserve /etc/deb-slim/rules.yaml)..."
+  dpkg --remove deb-slim || true
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+  fi
+  echo "deb-slim désinstallé. Pour supprimer aussi la config : sudo dpkg --purge deb-slim"
+  exit 0
+fi
+
+TMP_DIR="$(mktemp -d /tmp/deb-slim-install.XXXXXX)"
+DEB_FILE="${TMP_DIR}/deb-slim.deb"
+trap 'rm -rf "${TMP_DIR}"' EXIT
 
 echo "Vérification de Debian 13 (trixie)..."
 if ! grep -qE '^13(\.|$)|trixie' /etc/debian_version 2>/dev/null; then
@@ -26,7 +45,7 @@ if ! grep -qE '^13(\.|$)|trixie' /etc/debian_version 2>/dev/null; then
 fi
 
 echo "Téléchargement de deb-slim ${DEB_SLIM_VERSION}..."
-curl -fsSL "${DEB_URL}" -o "${DEB_FILE}"
+curl -fL --progress-bar "${DEB_URL}" -o "${DEB_FILE}"
 
 echo "Vérification de l'intégrité (SHA256)..."
 ACTUAL_SHA="$(sha256sum "${DEB_FILE}" | awk '{print $1}')"

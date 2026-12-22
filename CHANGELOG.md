@@ -31,7 +31,7 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et [Sema
 - **Packaging, distribution & racine du dépôt** :
   - `install.sh` à la racine pointant vers `gecarlamarie-cmyk/deb-slim` avec vérification Debian 13, contrôle SHA256 avant installation et activation `systemd`.
   - `Makefile` racine (`run`, `test`, `lint`, `build-deb`, `clean`), `README.md`, `CONTEXT.md`, `CHANGELOG.md` et `deb-slim/requirements.txt`.
-  - Paquet Debian `deb-slim_1.0.0_amd64.deb` + `.sha256` (`8a7d8b609c29fdc8a7b93e459febac740fb777f50c2439b07dc2dfad77a04613`).
+  - Paquet Debian `deb-slim_1.0.0_amd64.deb` + `.sha256` (`9ccb272208d58e51f668bc63ceb8643fb005b0058cfd740e88b1e8a5cda88acd`).
   - `DEBIAN/postinst` complété (création `/etc/deb-slim`, copie de secours `/usr/share/deb-slim/rules.yaml`, permissions logs, reload/enable/start `deb-slim.service`).
 - **Tests (7 fichiers, 30 tests)** :
   - `test_ncdu_parser.py`, `test_rules_engine.py`, `test_protected_deps.py`, `test_executor.py`, `test_desktop_fixer.py`, `test_cli.py`, `test_api.py`.

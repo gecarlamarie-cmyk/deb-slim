@@ -16,10 +16,13 @@ const PORT = Number(process.env.PORT || 3000);
 const IGNORED_DIRS = new Set(['build', '__pycache__', '.pytest_cache', '.git']);
 const ROOT_EXTRA_FILES = new Set([
   'install.sh',
+  'release.sh',
+  'test_integration.sh',
   'Makefile',
   'README.md',
   'CONTEXT.md',
   'CHANGELOG.md',
+  'CONTRIBUTING.md',
 ]);
 
 interface RepoFileEntry {
@@ -219,10 +222,13 @@ async function createServer() {
       '-czf',
       '-',
       'install.sh',
+      'release.sh',
+      'test_integration.sh',
       'Makefile',
       'README.md',
       'CONTEXT.md',
       'CHANGELOG.md',
+      'CONTRIBUTING.md',
       'deb-slim',
     ];
     const child = execFile('tar', args, { cwd: __dirname, maxBuffer: 20 * 1024 * 1024 });

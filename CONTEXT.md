@@ -48,7 +48,7 @@ Le dépôt associe deux couches cohérentes :
 
 - **Logs** : `/var/log/deb-slim.log` avec `RotatingFileHandler` (`5 Mo × 3 backups`), fallback automatique vers `~/.local/share/deb-slim/log` si `/var/log` n’est pas accessible en écriture. Historique des exécutions dans `deb-slim-history.jsonl`.
 - **Build `.deb`** : `make build-deb` produit `deb-slim/dist/deb-slim_1.0.0_amd64.deb` et `deb-slim_1.0.0_amd64.deb.sha256`.
-  - SHA256 actuel (`1.0.0`) : `8a7d8b609c29fdc8a7b93e459febac740fb777f50c2439b07dc2dfad77a04613`.
+  - SHA256 actuel (`1.0.0`) : `9ccb272208d58e51f668bc63ceb8643fb005b0058cfd740e88b1e8a5cda88acd`.
 - **Check-list avant chaque nouvelle release GitHub** :
   1. Incrémenter `VERSION` dans `deb-slim/deb_slim/version.py`, `Version:` dans `deb-slim/packaging/DEBIAN/control` et `DEB_SLIM_VERSION` dans `install.sh`.
   2. Exécuter `make test` (vérifier sur un venv Debian 13 que les 2 tests `FastAPI`/`PyYAML` s’exécutent et passent).
