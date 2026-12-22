@@ -34,6 +34,8 @@ find "${BUILD_ROOT}/usr/lib/deb-slim" -type d -name "__pycache__" -exec rm -rf {
 
 cp -r "${ROOT_DIR}/templates/"* "${BUILD_ROOT}/usr/share/deb-slim/templates/"
 cp -r "${ROOT_DIR}/static/"* "${BUILD_ROOT}/usr/share/deb-slim/static/"
+cp "${ROOT_DIR}/rules/rules.yaml" "${BUILD_ROOT}/usr/share/deb-slim/rules.yaml"
+chmod 0644 "${BUILD_ROOT}/usr/share/deb-slim/rules.yaml"
 cp "${ROOT_DIR}/rules/rules.yaml" "${BUILD_ROOT}/etc/deb-slim/rules.yaml"
 chmod 0644 "${BUILD_ROOT}/etc/deb-slim/rules.yaml"
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,9 @@ SYSTEM_LOG_FILE = Path("/var/log/deb-slim.log")
 FALLBACK_LOG_FILE = Path.home() / ".local" / "share" / "deb-slim" / "log"
 HISTORY_JSONL = Path("/var/log/deb-slim-history.jsonl")
 FALLBACK_HISTORY_JSONL = Path.home() / ".local" / "share" / "deb-slim" / "history.jsonl"
+
+LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 Mo
+LOG_BACKUP_COUNT = 3
 
 
 def _select_writable_path(primary: Path, fallback: Path) -> Path:
@@ -34,14 +38,19 @@ def get_history_file() -> Path:
 
 
 def get_logger(name: str = "deb-slim") -> logging.Logger:
-    """Configure et retourne le logger principal deb-slim."""
+    """Configure et retourne le logger principal deb-slim avec rotation (5 Mo x 3)."""
     logger = logging.getLogger(name)
     if logger.handlers:
         return logger
 
     logger.setLevel(logging.INFO)
     log_path = get_log_file()
-    handler = logging.FileHandler(log_path, encoding="utf-8")
+    handler = RotatingFileHandler(
+        log_path,
+        maxBytes=LOG_MAX_BYTES,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
     formatter = logging.Formatter(
         fmt="%(asctime)s | %(levelname)-7s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",

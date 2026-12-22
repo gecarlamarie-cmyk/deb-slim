@@ -8,7 +8,7 @@ interface DeliverablesViewProps {
 }
 
 const ONE_LINER =
-  'curl -fsSL https://raw.githubusercontent.com/<user>/deb-slim/main/install.sh | sudo bash';
+  'curl -fsSL https://raw.githubusercontent.com/gecarlamarie-cmyk/deb-slim/main/install.sh | sudo bash';
 
 export function DeliverablesView({ meta }: DeliverablesViewProps) {
   const [files, setFiles] = useState<RepoFileEntry[]>([]);

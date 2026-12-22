@@ -145,10 +145,19 @@ export default function App() {
   const [history, setHistory] = useState<HistoryEntry[]>(INITIAL_HISTORY);
   const [reclaimedAppliedBytes, setReclaimedAppliedBytes] = useState(0);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmChecked, setConfirmChecked] = useState(false);
+  const [toast, setToast] = useState<{ message: string; type: 'info' | 'success' | 'error' } | null>(null);
   const [meta, setMeta] = useState<RepoMeta | null>(null);
   const [lastReport, setLastReport] = useState<DryRunReport>(() =>
     buildReport(new Set(), 'DRY-RUN')
   );
+
+  const pushToast = (message: string, type: 'info' | 'success' | 'error' = 'info') => {
+    setToast({ message, type });
+    setTimeout(() => {
+      setToast((prev) => (prev?.message === message ? null : prev));
+    }, 3600);
+  };
 
   useEffect(() => {
     fetch('/api/meta')
@@ -199,6 +208,12 @@ export default function App() {
     };
     setHistory((prev) => [entry, ...prev]);
     setActiveTab('dryrun');
+    pushToast(
+      mode === 'APPLY'
+        ? `Exécution simulée terminée (${formatBytes(report.reclaimedBytes)})`
+        : `Rapport dry-run mis à jour (${formatBytes(report.reclaimedBytes)})`,
+      mode === 'APPLY' ? 'success' : 'info'
+    );
   };
 
   const effectiveSelectedCount = useMemo(() => selectedIds.size, [selectedIds]);
@@ -268,7 +283,10 @@ export default function App() {
               report={lastReport}
               selectedCount={effectiveSelectedCount}
               onRefreshDryRun={() => runSimulation('DRY-RUN')}
-              onRequestApply={() => setConfirmOpen(true)}
+              onRequestApply={() => {
+                setConfirmChecked(false);
+                setConfirmOpen(true);
+              }}
             />
           )}
           {activeTab === 'history' && <HistoryView entries={history} />}
@@ -276,19 +294,51 @@ export default function App() {
         </main>
       </div>
 
-      {/* Confirmation dialog before APPLY */}
+      {/* Toast notification */}
+      {toast && (
+        <div
+          role="status"
+          className={`fixed right-4 top-4 z-50 rounded-lg border bg-[#111827] px-4 py-2.5 text-xs font-medium shadow-xl ${
+            toast.type === 'success'
+              ? 'border-emerald-500/40 text-emerald-300'
+              : toast.type === 'error'
+              ? 'border-red-500/40 text-red-300'
+              : 'border-sky-500/40 text-sky-300'
+          }`}
+        >
+          {toast.message}
+        </div>
+      )}
+
+      {/* 2-step confirmation dialog before APPLY */}
       {confirmOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-md rounded-lg border border-slate-700 bg-[#111827] p-6">
+          <div className="w-full max-w-lg rounded-lg border border-slate-700 bg-[#111827] p-6">
             <h2 className="text-lg font-semibold text-slate-100">
               Confirmer l’application
             </h2>
             <p className="mt-2 text-sm text-slate-400">
-              Vous allez exécuter la prévisualisation d’application pour{' '}
+              Vérifiez les{' '}
               <span className="font-mono text-slate-100">{effectiveSelectedCount}</span>{' '}
-              règle(s). Les chemins protégés (~/.config, keyrings, .ssh) et les paquets
-              GNOME restent strictement bloqués.
+              règle(s) cochée(s). Les chemins protégés (~/.config, keyrings, .ssh) et les
+              paquets GNOME restent strictement bloqués.
             </p>
+            <div className="mt-3 max-h-40 overflow-y-auto rounded-md border border-slate-800 bg-[#0b0f17] p-3 font-mono text-[11px] text-slate-300">
+              {DEFAULT_RULES.filter((r) => selectedIds.has(r.id)).map((r) => (
+                <div key={r.id} className="py-0.5">
+                  [{r.risk}] {r.target} ({r.estimateLabel})
+                </div>
+              ))}
+            </div>
+            <label className="mt-4 flex cursor-pointer items-center gap-2.5 text-xs text-slate-200">
+              <input
+                type="checkbox"
+                checked={confirmChecked}
+                onChange={(e) => setConfirmChecked(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-600 bg-slate-900 accent-red-500"
+              />
+              <span>Je comprends que cette action est irréversible</span>
+            </label>
             <div className="mt-5 flex justify-end gap-2.5">
               <button
                 type="button"
@@ -299,11 +349,13 @@ export default function App() {
               </button>
               <button
                 type="button"
+                disabled={!confirmChecked}
                 onClick={() => {
                   setConfirmOpen(false);
+                  setConfirmChecked(false);
                   runSimulation('APPLY');
                 }}
-                className="rounded-md bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-500"
+                className="rounded-md bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Confirmer APPLIQUER
               </button>

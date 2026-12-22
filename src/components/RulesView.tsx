@@ -56,7 +56,10 @@ export function RulesView({
     try {
       const res = await fetch('/api/repo/rules', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'deb-slim',
+        },
         body: JSON.stringify({ content: yamlContent }),
       });
       const data = await res.json();

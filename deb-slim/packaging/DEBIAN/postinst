@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -e
 
-# Créer le fichier de log et vérifier les permissions
+# Créer le dossier de configuration et copier les règles par défaut si absentes
+if [ ! -d /etc/deb-slim ]; then
+  mkdir -p /etc/deb-slim
+fi
+if [ ! -f /etc/deb-slim/rules.yaml ] && [ -f /usr/share/deb-slim/rules.yaml ]; then
+  cp /usr/share/deb-slim/rules.yaml /etc/deb-slim/rules.yaml
+  chmod 0644 /etc/deb-slim/rules.yaml
+fi
+
+# Créer le fichier de log et restreindre les permissions
 touch /var/log/deb-slim.log
 chmod 640 /var/log/deb-slim.log || true
 
-# Recharger systemd si présent (activation laissée optionnelle via install.sh)
+# Activer et démarrer le service systemd (optionnel, tolérant hors systemd)
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-  systemctl daemon-reload || true
-  echo "deb-slim installé. Pour activer au démarrage : sudo systemctl enable --now deb-slim.service"
+  systemctl daemon-reload
+  systemctl enable deb-slim.service 2>/dev/null || true
+  systemctl start deb-slim.service 2>/dev/null || true
 fi
 
-echo "Configuration modifiable dans /etc/deb-slim/rules.yaml (préservée lors des upgrades)."
-echo "Interface web disponible sur http://localhost:8000 après démarrage du service."
+echo "deb-slim installé. Interface web : http://localhost:8000"
+echo "Fichier de règles : /etc/deb-slim/rules.yaml (préservé à l'upgrade)"
+echo "CLI : deb-slim scan"
+
+exit 0

@@ -14,6 +14,7 @@ const DEB_SHA_PATH = path.join(REPO_ROOT, 'dist', 'deb-slim_1.0.0_amd64.deb.sha2
 const PORT = Number(process.env.PORT || 3000);
 
 const IGNORED_DIRS = new Set(['build', '__pycache__', '.pytest_cache', '.git']);
+const ROOT_EXTRA_FILES = new Set(['install.sh', 'Makefile', 'README.md']);
 
 interface RepoFileEntry {
   path: string;
@@ -104,6 +105,16 @@ async function createServer() {
 
   app.get('/api/repo/files', (_req, res) => {
     const files: RepoFileEntry[] = [];
+    for (const rootFile of ROOT_EXTRA_FILES) {
+      const fullRoot = path.join(__dirname, rootFile);
+      if (fs.existsSync(fullRoot) && fs.statSync(fullRoot).isFile()) {
+        files.push({
+          path: rootFile,
+          sizeBytes: fs.statSync(fullRoot).size,
+          category: 'Racine dépôt',
+        });
+      }
+    }
     walkRepo(REPO_ROOT, REPO_ROOT, files);
     files.sort((a, b) => a.path.localeCompare(b.path));
     res.json({ files });
@@ -111,7 +122,9 @@ async function createServer() {
 
   app.get('/api/repo/file', (req, res) => {
     const relPath = String(req.query.path || '');
-    const safePath = resolveSafeRepoFile(relPath);
+    const safePath = ROOT_EXTRA_FILES.has(relPath)
+      ? path.join(__dirname, relPath)
+      : resolveSafeRepoFile(relPath);
     if (!safePath || !fs.existsSync(safePath) || !fs.statSync(safePath).isFile()) {
       res.status(404).json({ error: 'Fichier introuvable' });
       return;
@@ -149,6 +162,13 @@ async function createServer() {
   });
 
   app.post('/api/repo/rules', (req, res) => {
+    const csrfHeader = String(req.headers['x-requested-with'] || '').trim().toLowerCase();
+    if (csrfHeader !== 'deb-slim') {
+      res.status(403).json({
+        error: "Protection CSRF : en-tête 'X-Requested-With: deb-slim' requis.",
+      });
+      return;
+    }
     const content = typeof req.body?.content === 'string' ? req.body.content : '';
     if (!content.trim() || content.length > 200_000) {
       res.status(400).json({ error: 'Contenu YAML invalide ou trop volumineux.' });
@@ -192,6 +212,9 @@ async function createServer() {
       '--exclude=.pytest_cache',
       '-czf',
       '-',
+      'install.sh',
+      'Makefile',
+      'README.md',
       'deb-slim',
     ];
     const child = execFile('tar', args, { cwd: __dirname, maxBuffer: 20 * 1024 * 1024 });

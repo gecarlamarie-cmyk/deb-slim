@@ -7,6 +7,8 @@
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
   <div class="shell">
     <aside class="sidebar">
       <div class="brand">deb-slim</div>
@@ -17,10 +19,11 @@
         <button data-tab="rules">Règles</button>
         <button data-tab="dryrun">Rapport dry-run</button>
         <button data-tab="history">Historique</button>
+        <button data-tab="config">Configuration</button>
       </nav>
       <div class="sidebar-footer">
-        <div>{{ rules_path }}</div>
-        <div class="mono">sha256: {{ rules_sha256 }}…</div>
+        <div id="sidebar-rules-path">{{ rules_path }}</div>
+        <div id="sidebar-rules-sha" class="mono">sha256: {{ rules_sha256 }}…</div>
       </div>
     </aside>
 
@@ -50,8 +53,11 @@
             <p class="subtitle">Moteur Python pur multi-threadé avec fallback automatique vers <code>ncdu -o</code>.</p>
           </div>
           <div class="controls">
-            <input id="scan-path" type="text" value="/home" class="input">
-            <button id="btn-scan" class="btn-primary">Scanner</button>
+            <input id="scan-path" type="text" value="/home" class="input" placeholder="/home">
+            <button id="btn-scan" class="btn-primary">
+              <span class="btn-label">Scanner</span>
+              <span class="spinner hidden" aria-hidden="true"></span>
+            </button>
           </div>
         </div>
         <div id="scan-meta" class="meta-line"></div>
@@ -70,8 +76,10 @@
             <h1>Règles de nettoyage</h1>
             <p class="subtitle">Aucune règle n'est cochée au premier lancement. Cochez manuellement avant simulation.</p>
           </div>
-          <div class="controls">
+          <div class="controls controls-wrap">
+            <input id="rules-search" type="search" class="input" placeholder="Filtrer par cible ou description…">
             <span id="selected-counter" class="meta-line">0 règle cochée</span>
+            <button id="btn-select-safe" class="btn-secondary">Tout cocher (SÛR)</button>
             <button id="btn-clear-rules" class="btn-secondary">Tout décocher</button>
           </div>
         </div>
@@ -85,8 +93,11 @@
             <p class="subtitle">Vérification préalable avant suppression effective, incluant la simulation APT.</p>
           </div>
           <div class="controls">
-            <button id="btn-run-dryrun" class="btn-secondary">Actualiser dry-run</button>
-            <button id="btn-apply-real" class="btn-danger">APPLIQUER</button>
+            <button id="btn-run-dryrun" class="btn-secondary">
+              <span class="btn-label">Actualiser dry-run</span>
+              <span class="spinner hidden" aria-hidden="true"></span>
+            </button>
+            <button id="btn-apply-real" class="btn-danger" disabled>APPLIQUER</button>
           </div>
         </div>
         <div id="dryrun-summary" class="metrics-row"></div>
@@ -100,7 +111,7 @@
 
       <section id="tab-history" class="panel">
         <h1>Historique des exécutions</h1>
-        <p class="subtitle">Journal persisté dans <code>/var/log/deb-slim.log</code> et <code>deb-slim-history.jsonl</code>.</p>
+        <p class="subtitle">Journal persisté dans <code>/var/log/deb-slim.log</code> (rotation 5 Mo × 3) et <code>deb-slim-history.jsonl</code>.</p>
         <table class="data-table">
           <thead>
             <tr><th>Horodatage</th><th>Mode</th><th class="right">Sélection</th><th class="right">Traités</th><th class="right">Ignorés</th><th class="right">Volume</th></tr>
@@ -108,8 +119,53 @@
           <tbody id="history-body"></tbody>
         </table>
       </section>
+
+      <section id="tab-config" class="panel">
+        <div class="row-between">
+          <div>
+            <h1>Configuration (rules.yaml)</h1>
+            <p class="subtitle">Édition directe du fichier actif avec validation YAML et contrôle des sections protégées avant sauvegarde.</p>
+          </div>
+          <div class="controls">
+            <button id="btn-reload-yaml" class="btn-secondary">Recharger</button>
+            <button id="btn-save-yaml" class="btn-primary">
+              <span class="btn-label">Valider et enregistrer</span>
+              <span class="spinner hidden" aria-hidden="true"></span>
+            </button>
+          </div>
+        </div>
+        <div class="config-meta">
+          <span id="yaml-path" class="mono meta-line">{{ rules_path }}</span>
+          <span id="yaml-sha" class="mono meta-line">sha256: {{ rules_sha256 }}…</span>
+          <span id="yaml-lines" class="mono meta-line">0 ligne</span>
+        </div>
+        <textarea id="yaml-editor" class="yaml-editor" spellcheck="false" aria-label="Éditeur rules.yaml"></textarea>
+        <p class="meta-line" style="margin-top: 8px;">
+          Sécurité : les sections <code>protected_paths</code> et <code>protected_packages</code> doivent obligatoirement rester non vides.
+        </p>
+      </section>
     </main>
   </div>
+
+  <!-- Modale de confirmation en 2 étapes pour APPLIQUER -->
+  <div id="apply-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="apply-modal-title">
+    <div class="modal-card">
+      <h2 id="apply-modal-title" style="margin-top: 0;">Confirmer l'exécution réelle</h2>
+      <p class="subtitle" style="margin-bottom: 12px;">
+        Vérifiez les règles ci-dessous. Les chemins protégés et les paquets GNOME restent strictement bloqués.
+      </p>
+      <div id="apply-modal-list" class="modal-summary"></div>
+      <label class="modal-check">
+        <input type="checkbox" id="apply-confirm-check">
+        <span>Je comprends que cette action est irréversible</span>
+      </label>
+      <div class="modal-actions">
+        <button id="btn-modal-cancel" class="btn-secondary">Annuler</button>
+        <button id="btn-modal-confirm" class="btn-danger" disabled>APPLIQUER</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
 </body>
 </html>
