@@ -32,6 +32,7 @@ from deb_slim.rules_engine import (
     DEFAULT_PROTECTED_PACKAGES,
     DEFAULT_PROTECTED_PATHS,
     build_rules_list,
+    get_cleanable_patterns,
     load_rules_config,
 )
 from deb_slim.version import VERSION, resolve_rules_path, rules_checksum
@@ -254,12 +255,44 @@ async def index(request: Request) -> HTMLResponse:
 
 @app.get("/api/dashboard")
 async def api_dashboard() -> dict[str, Any]:
+    config = load_rules_config()
+    protected_paths = list(config.get("protected_paths") or DEFAULT_PROTECTED_PATHS)
+    home_scan = top_home_directories(
+        "/home",
+        limit=10,
+        protected_paths=protected_paths,
+        cleanable_patterns=get_cleanable_patterns(config),
+        include_summary=True,
+    )
+    if not isinstance(home_scan, dict):
+        raise RuntimeError("Le scanner n'a pas retourné son résumé de volumes.")
+    home_totals = {
+        key: home_scan[key]
+        for key in (
+            "total_bytes",
+            "cleanable_bytes",
+            "protected_bytes",
+            "neutral_bytes",
+            "total_human",
+            "cleanable_human",
+            "protected_human",
+            "neutral_human",
+        )
+    }
     return {
         "version": VERSION,
         "rules_path": str(resolve_rules_path()),
         "rules_sha256": rules_checksum(),
         "disk": get_disk_usage("/"),
-        "top_home": top_home_directories("/home", limit=10),
+        "top_home": home_scan["directories"],
+        "home_totals": home_totals,
+        "home_summary": (
+            f"Sur les dossiers du Top 10 (sans recompter les sous-dossiers) : "
+            f"{home_totals['cleanable_human']} récupérables parmi les cibles présentes "
+            f"selon les règles actuelles, "
+            f"{home_totals['protected_human']} protégés et "
+            f"{home_totals['neutral_human']} à analyser. Aucun nettoyage n'est lancé ici."
+        ),
     }
 
 

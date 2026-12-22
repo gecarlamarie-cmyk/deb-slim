@@ -108,15 +108,66 @@
       const body = document.getElementById("top-home-body");
       body.innerHTML =
         (data.top_home || [])
-          .map(
-            (item) => `<tr>
+          .map((item) => {
+            const status = item.protection_status || "NEUTRE";
+            const details =
+              {
+                PROTÉGÉ: {
+                  className: "protection-protected",
+                  icon: "🔒",
+                  action: "Ne jamais supprimer : ce dossier peut contenir des secrets et des données personnelles sensibles.",
+                },
+                NETTOYABLE: {
+                  className: "protection-cleanable",
+                  icon: "🧹",
+                  action: "Pour le nettoyer, choisissez la règle dans l'onglet Règles puis vérifiez le rapport dry-run avant toute exécution.",
+                },
+                NEUTRE: {
+                  className: "protection-neutral",
+                  icon: "⚪",
+                  action: "Analysez d'abord ce dossier dans l'onglet Scan disque; ne le supprimez pas à l'aveugle.",
+                },
+              }[status] || {
+                className: "protection-neutral",
+                icon: "⚪",
+                action: "Analysez d'abord ce dossier dans l'onglet Scan disque; ne le supprimez pas à l'aveugle.",
+              };
+            const reason =
+              item.protection_reason || "Aucune règle de protection ou de nettoyage ne correspond à ce dossier.";
+            const tooltip = `${reason} ${details.action}`;
+            const sizeClass =
+              status === "NETTOYABLE" && reason.startsWith("Contient une cible")
+                ? "status-size-neutral"
+                : status === "NETTOYABLE"
+                ? "status-size-cleanable"
+                : status === "PROTÉGÉ"
+                ? "status-size-protected"
+                : "status-size-neutral";
+            return `<tr>
               <td class="mono">${escapeHtml(item.path)}</td>
               <td>${escapeHtml(item.user)}</td>
               <td class="right">${escapeHtml(item.item_count)}</td>
-              <td class="right">${escapeHtml(item.size_human)}</td>
-            </tr>`
-          )
-          .join("") || `<tr><td colspan="4" class="meta-line">Aucun dossier /home/* détecté.</td></tr>`;
+              <td class="right ${sizeClass}">${escapeHtml(fmtBytes(item.size_bytes))}</td>
+              <td><span class="protection-badge ${details.className}" title="${escapeHtml(tooltip)}" aria-label="${escapeHtml(`${status}. ${tooltip}`)}"><span aria-hidden="true">${escapeHtml(details.icon)}</span> ${escapeHtml(status)}</span></td>
+            </tr>`;
+          })
+          .join("") || `<tr><td colspan="5" class="meta-line">Aucun dossier /home/* détecté.</td></tr>`;
+      const totals = data.home_totals || {};
+      const totalBytes =
+        Number(totals.total_bytes) ||
+        (data.top_home || []).reduce((sum, item) => sum + (Number(item.size_bytes) || 0), 0);
+      const cleanableBytes = Number(totals.cleanable_bytes) || 0;
+      const protectedBytes = Number(totals.protected_bytes) || 0;
+      const neutralBytes =
+        Number(totals.neutral_bytes) || Math.max(0, totalBytes - cleanableBytes - protectedBytes);
+      document.getElementById("home-summary").textContent =
+        data.home_summary || "Volumes calculés pour les dossiers du Top 10 uniquement.";
+      document.getElementById("home-summary-cards").innerHTML = `
+        <div class="metric-card summary-cleanable"><div class="metric-label">Récupérable selon les règles</div><div class="metric-value">${escapeHtml(fmtBytes(cleanableBytes))}</div></div>
+        <div class="metric-card summary-protected"><div class="metric-label">Protégé</div><div class="metric-value">${escapeHtml(fmtBytes(protectedBytes))}</div></div>
+        <div class="metric-card summary-neutral"><div class="metric-label">À analyser</div><div class="metric-value">${escapeHtml(fmtBytes(neutralBytes))}</div></div>
+        <div class="metric-card"><div class="metric-label">Total du Top 10</div><div class="metric-value">${escapeHtml(fmtBytes(totalBytes))}</div></div>
+      `;
     } catch {
       // Toast déjà affiché
     }

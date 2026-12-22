@@ -41,7 +41,7 @@ Le dépôt associe deux couches cohérentes :
   - `deb-slim/scanner/` : `disk_scanner.py` (Python pur `ThreadPoolExecutor` + `shutil.disk_usage`) et `ncdu_parser.py` (JSON export `ncdu -o`).
   - `deb-slim/rules/rules.yaml` : source unique des règles (installée dans `/etc/deb-slim/rules.yaml` via `conffiles`, copie de secours dans `/usr/share/deb-slim/rules.yaml`).
   - `deb-slim/packaging/` : scripts et métadonnées `dpkg-deb` + unité `deb-slim.service`.
-  - `deb-slim/tests/` : 7 suites compatibles `pytest` et `python3 -m unittest` (30 tests au total).
+  - `deb-slim/tests/` : 7 suites compatibles `pytest` et `python3 -m unittest` (33 tests au total).
 - **Console de démonstration & livrables (`server.ts`, `src/`)** : interface React/Vite + Express permettant de tester le parcours sur un profil de référence Debian 13, d’inspecter les sources, d’éditer `rules.yaml`, d’exécuter les tests Python et de télécharger `deb-slim_1.0.0_amd64.deb`, son `.sha256` et l’archive `.tar.gz`.
 
 ## 5. Logging, packaging et release
@@ -55,3 +55,28 @@ Le dépôt associe deux couches cohérentes :
   3. Exécuter `make build-deb`.
   4. Reporter le nouveau SHA256 dans `install.sh` (`DEB_SHA256=...`) et `README.md`.
   5. Mettre à jour `CHANGELOG.md` puis publier le `.deb` et son `.sha256` dans GitHub Releases (`vX.Y.Z`).
+
+## 6. Dashboard — classification et volumes
+
+- `deb_slim/rules_engine.py:get_cleanable_patterns()` collecte les motifs de `caches_users.targets` et `caches_users.duplicate_apps.patterns`. `classify_path_status()` applique la priorité stricte **PROTÉGÉ** (via `is_path_protected()`), puis **NETTOYABLE** (correspondance avec un motif, descendance d’une cible ou dossier parent d’une cible), sinon **NEUTRE**. Les dossiers racines des motifs protégés terminés par `/**` sont aussi reconnus comme protégés.
+- `scanner/disk_scanner.py:top_home_directories()` conserve son retour historique en liste par défaut et enrichit chaque entrée avec `size_bytes`, `protection_status` et `protection_reason`. Les arguments de classification restent optionnels; si `cleanable_patterns` est absent ou vide, toutes les lignes sont **NEUTRE**, même si `protected_paths` est transmis. L’import du moteur de règles est local à l’appel du scanner.
+- Avec `include_summary=True`, le scanner renvoie les entrées et les totaux. `total_bytes` additionne les racines affichées sans recompter leurs sous-dossiers; `cleanable_bytes` ne compte que les cibles de nettoyage existantes sous les racines retenues; `protected_bytes` couvre les racines protégées; `neutral_bytes` correspond au reste. Ainsi un dossier parent classé NETTOYABLE n’est pas assimilé en entier à une cible récupérable.
+- `GET /api/dashboard` charge la configuration active, passe les protections et motifs au scanner, puis conserve `top_home` comme liste rétrocompatible et expose les agrégats dans `home_totals` ainsi qu’un récapitulatif humain dans `home_summary`.
+- `templates/index.html`, `static/app.js` et `static/style.css` présentent l’avertissement `.dash-warning`, les statuts **PROTÉGÉ 🔒**, **NETTOYABLE 🧹**, **NEUTRE ⚪**, les raisons et consignes au survol, la légende et les cartes de volumes. Les parents partiels sont signalés et leur taille n’est pas colorée comme entièrement récupérable. Les chaînes dynamiques injectées dans le DOM continuent de passer par `escapeHtml()`.
+- Les protections CSRF, anti-path-traversal, rate limit et échappement n’ont pas été modifiées. `rules/rules.yaml` et `deb_slim/executor.py` sont inchangés : le Dashboard informe, il n’exécute pas de suppression.
+- Les tests ajoutés dans `test_rules_engine.py` et `test_api.py` couvrent la priorité protégée, les motifs caches/doublons, les statuts `.config`, `.cache/uv`, `.npm`, `vibe` et `squashfs-root`, les parents de cibles, les totaux sans double comptage, la réponse API et le mode neutre sans motifs de nettoyage. L’inventaire courant est de **33 tests**.
+
+## 7. Validation observée et étapes restantes
+
+### Déjà vérifié dans l’environnement de travail
+
+- `PYTHONPATH=deb-slim python3 -m unittest discover -s deb-slim/tests -v` : **33 tests exécutés, succès**.
+- `python3 -m compileall` sur les modules et tests modifiés, `node --check deb-slim/static/app.js` et `git diff --check` : succès.
+- Les commandes `make test` et `make lint` n’ont pas pu être lancées ici : l’exécutable `make` est absent. Le repli unittest ci-dessus a été exécuté directement. Ruff et mypy sont également absents (`python3 -m ruff` / `python3 -m mypy` indiquent qu’ils ne sont pas installés); le lint et le typage n’ont donc pas été validés. Aucune intégration réelle sur une VM Debian 13 ni aucun build `.deb` n’a été réalisé dans cette validation.
+
+### À faire avant une validation de release
+
+1. Préparer un environnement de développement disposant de GNU Make et installer les dépendances de développement de `deb-slim/requirements.txt`.
+2. Depuis la racine du dépôt, exécuter `make test` et `make lint`; vérifier explicitement les résultats Ruff/mypy et corriger toute régression avant de déclarer ces contrôles validés.
+3. Sur une VM Debian 13 (`trixie`) de test, lancer `./test_integration.sh` et `make build-deb`; vérifier l’API du Dashboard avec les règles actives, puis contrôler visuellement l’absence de débordement aux largeurs mobile/tablette (notamment 390, 560 et 820 px).
+4. Pour une release, appliquer ensuite la check-list de version, SHA256, paquet et publication de la section 5; ne pas considérer ces opérations comme accomplies tant que leurs résultats n’ont pas été observés.

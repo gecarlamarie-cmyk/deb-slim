@@ -14,7 +14,7 @@ make run
 ## Vérifications avant soumission
 
 ```bash
-make test       # Exécute les 30 tests unitaires (pytest ou unittest)
+make test       # Exécute les 33 tests unitaires (pytest ou unittest)
 make lint       # Vérifie le code Python avec ruff et mypy
 make build-deb  # Vérifie la construction du paquet .deb
 ```

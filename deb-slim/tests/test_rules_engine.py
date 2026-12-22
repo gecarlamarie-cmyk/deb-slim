@@ -8,6 +8,8 @@ from deb_slim.rules_engine import (
     RISK_BLOCKED,
     RISK_SAFE,
     build_rules_list,
+    classify_path_status,
+    get_cleanable_patterns,
     is_path_protected,
     select_kernels_to_remove,
 )
@@ -40,6 +42,43 @@ class TestRulesEngine(unittest.TestCase):
         for candidate in allowed_samples:
             is_prot, _ = is_path_protected(candidate)
             self.assertFalse(is_prot, f"Ne devrait pas être bloqué : {candidate}")
+
+    def test_dashboard_classifies_protected_cleanable_and_neutral_paths(self) -> None:
+        config = {
+            "caches_users": {
+            "targets": [
+                {"pattern": "/home/*/.cache/uv"},
+                {"pattern": "/home/*/.npm"},
+            ],
+            "duplicate_apps": {
+                "patterns": [{"pattern": "/home/*/Downloads/*.AppImage"}]
+            },
+            }
+        }
+        cleanable = get_cleanable_patterns(config)
+        self.assertIn("/home/*/Downloads/*.AppImage", cleanable)
+        protected = ["/home/*/.config/**"]
+
+        status, reason = classify_path_status(
+            "/home/alice/.config", protected, cleanable + ["/home/*/.config"]
+        )
+        self.assertEqual(status, "PROTÉGÉ")
+        self.assertIn(".config", reason)
+
+        self.assertEqual(
+            classify_path_status("/home/alice/.cache/uv", protected, cleanable)[0],
+            "NETTOYABLE",
+        )
+        self.assertEqual(
+            classify_path_status("/home/alice/.npm", protected, cleanable)[0],
+            "NETTOYABLE",
+        )
+        self.assertEqual(
+            classify_path_status("/home/alice/.cache", protected, cleanable)[0],
+            "NETTOYABLE",
+        )
+        for path in ("/home/alice/vibe", "/home/alice/squashfs-root"):
+            self.assertEqual(classify_path_status(path, protected, cleanable)[0], "NEUTRE")
 
     def test_build_rules_list_is_conservative_and_marks_blocked(self) -> None:
         cfg = {

@@ -37,13 +37,29 @@
         <h1>Espace disque et utilisateurs</h1>
         <p class="subtitle">Mode conservateur actif : GNOME, Brave, GitHub Copilot et Mistral Vibe sont préservés.</p>
         <div id="disk-summary" class="metrics-row"></div>
+        <div class="dash-warning" role="note">
+          La taille affichée ne signifie pas que tout peut être supprimé. Seuls les dossiers marqués
+          <strong>NETTOYABLE</strong> correspondent aux règles de nettoyage actuelles; aucune action
+          n'est lancée depuis le Dashboard. Pour un dossier parent, seule la taille des cibles présentes
+          est comptée comme récupérable.
+        </div>
+        <h2>Volume des dossiers analysés</h2>
+        <p id="home-summary" class="subtitle">Calcul du volume des dossiers du Top 10…</p>
+        <div id="home-summary-cards" class="metrics-row"></div>
         <h2>Top 10 dossiers /home/*</h2>
-        <table class="data-table">
-          <thead>
-            <tr><th>Chemin</th><th>Utilisateur</th><th class="right">Éléments</th><th class="right">Taille</th></tr>
-          </thead>
-          <tbody id="top-home-body"></tbody>
-        </table>
+        <div class="dashboard-legend" aria-label="Légende des statuts">
+          <span><span class="protection-badge protection-cleanable"><span aria-hidden="true">🧹</span> NETTOYABLE</span> Cible ou parent d'une cible de nettoyage</span>
+          <span><span class="protection-badge protection-protected"><span aria-hidden="true">🔒</span> PROTÉGÉ</span> Préservé par les protections</span>
+          <span><span class="protection-badge protection-neutral"><span aria-hidden="true">⚪</span> NEUTRE</span> À analyser, non classé</span>
+        </div>
+        <div class="dashboard-table-wrap">
+          <table class="data-table dashboard-table">
+            <thead>
+              <tr><th>Chemin</th><th>Utilisateur</th><th class="right">Éléments</th><th class="right">Taille</th><th>Statut</th></tr>
+            </thead>
+            <tbody id="top-home-body"></tbody>
+          </table>
+        </div>
       </section>
 
       <section id="tab-scan" class="panel">

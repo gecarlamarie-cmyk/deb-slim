@@ -147,6 +147,78 @@ def is_path_protected(
     return False, None
 
 
+def get_cleanable_patterns(config: dict[str, Any]) -> list[str]:
+    """Retourne les motifs de caches et d'installateurs définis dans la configuration."""
+    caches_cfg = config.get("caches_users") or {}
+    patterns: list[str] = []
+    for entry in caches_cfg.get("targets") or []:
+        pattern = str(entry.get("pattern", "")).strip()
+        if pattern:
+            patterns.append(pattern)
+
+    duplicates_cfg = caches_cfg.get("duplicate_apps") or {}
+    for entry in duplicates_cfg.get("patterns") or []:
+        pattern = entry if isinstance(entry, str) else entry.get("pattern", "")
+        pattern = str(pattern).strip()
+        if pattern:
+            patterns.append(pattern)
+    return patterns
+
+
+def classify_path_status(
+    path: str,
+    protected_paths: list[str] | tuple[str, ...],
+    cleanable_patterns: list[str] | tuple[str, ...],
+) -> tuple[str, str]:
+    """Classe un dossier en privilégiant toujours la protection sur le nettoyage."""
+    normalized = path.replace("\\", "/").rstrip("/") or "/"
+    protected, reason = is_path_protected(normalized, protected_paths)
+    if not protected:
+        # Une règle terminée par /** protège aussi le dossier racine visé.
+        protected, reason = is_path_protected(
+            f"{normalized}/.__deb_slim_status_probe__", protected_paths
+        )
+    if protected:
+        return "PROTÉGÉ", reason or "Ce chemin est couvert par une protection."
+
+    path_parts = [part for part in normalized.split("/") if part]
+    for pattern in cleanable_patterns:
+        normalized_pattern = pattern.replace("\\", "/").strip().rstrip("/")
+        if not normalized_pattern:
+            continue
+        if fnmatch.fnmatch(normalized, normalized_pattern):
+            return "NETTOYABLE", f"Correspond à une cible de nettoyage : '{pattern}'"
+
+        ancestors = ["/" + "/".join(path_parts[:idx]) for idx in range(len(path_parts), 0, -1)]
+        if any(fnmatch.fnmatch(ancestor, normalized_pattern) for ancestor in ancestors):
+            return "NETTOYABLE", f"Descend d'une cible de nettoyage : '{pattern}'"
+
+        pattern_parts = [part for part in normalized_pattern.split("/") if part]
+
+        def matches_pattern_prefix(path_index: int, pattern_index: int) -> bool:
+            if path_index == len(path_parts):
+                return True
+            if pattern_index == len(pattern_parts):
+                return False
+            segment = pattern_parts[pattern_index]
+            if segment == "**":
+                return any(
+                    matches_pattern_prefix(path_index + consumed, pattern_index + 1)
+                    for consumed in range(len(path_parts) - path_index + 1)
+                )
+            return fnmatch.fnmatchcase(path_parts[path_index], segment) and (
+                matches_pattern_prefix(path_index + 1, pattern_index + 1)
+            )
+
+        if matches_pattern_prefix(0, 0):
+            return (
+                "NETTOYABLE",
+                f"Contient une cible de nettoyage '{pattern}' ; seule cette cible est récupérable.",
+            )
+
+    return "NEUTRE", "Aucune règle de protection ou de nettoyage ne correspond à ce dossier."
+
+
 def is_package_protected(
     package_name: str,
     protected_packages: list[str] | tuple[str, ...] = DEFAULT_PROTECTED_PACKAGES,

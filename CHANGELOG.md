@@ -3,6 +3,11 @@
 Toutes les modifications notables de **deb-slim** sont consignées dans ce fichier.
 Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et [Semantic Versioning](https://semver.org/lang/fr/).
 
+## [Unreleased]
+
+### Modifié
+- **Dashboard** : statuts **PROTÉGÉ / NETTOYABLE / NEUTRE** avec raisons et consignes d’action, légende responsive et résumé des volumes; les cibles réellement présentes déterminent le récupérable et les chemins imbriqués ne gonflent pas le total.
+
 ## [1.0.0] — 2026-12-22
 
 ### Ajouté
@@ -33,7 +38,7 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et [Sema
   - `Makefile` racine (`run`, `test`, `lint`, `build-deb`, `clean`), `README.md`, `CONTEXT.md`, `CHANGELOG.md` et `deb-slim/requirements.txt`.
   - Paquet Debian `deb-slim_1.0.0_amd64.deb` + `.sha256` (`9ccb272208d58e51f668bc63ceb8643fb005b0058cfd740e88b1e8a5cda88acd`).
   - `DEBIAN/postinst` complété (création `/etc/deb-slim`, copie de secours `/usr/share/deb-slim/rules.yaml`, permissions logs, reload/enable/start `deb-slim.service`).
-- **Tests (7 fichiers, 30 tests)** :
+- **Tests (7 fichiers, 33 tests)** :
   - `test_ncdu_parser.py`, `test_rules_engine.py`, `test_protected_deps.py`, `test_executor.py`, `test_desktop_fixer.py`, `test_cli.py`, `test_api.py`.
 - **Console interactive & Livrables (`server.ts`, `src/`)** :
   - Aperçu interactif sombre sur profil de référence Debian 13 avec modale 2 étapes, notifications toast, protection CSRF sur `/api/repo/rules`, explorateur de fichiers, exécution des tests Python et téléchargements `.deb`, `.sha256`, `.tar.gz`.

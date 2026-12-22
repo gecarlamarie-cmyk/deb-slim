@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import os
 import shutil
 import subprocess
@@ -196,40 +197,128 @@ def scan_directory(
     }
 
 
-def top_home_directories(home_root: str | Path = "/home", limit: int = 10) -> list[dict[str, Any]]:
-    """Retourne les `limit` plus gros dossiers de premier/second niveau sous /home/*."""
+def top_home_directories(
+    home_root: str | Path = "/home",
+    limit: int = 10,
+    *,
+    protected_paths: list[str] | tuple[str, ...] | None = None,
+    cleanable_patterns: list[str] | tuple[str, ...] | None = None,
+    include_summary: bool = False,
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """Retourne les plus gros dossiers de /home, avec un résumé optionnel des statuts."""
+    from deb_slim.rules_engine import classify_path_status
+
     base = Path(home_root)
     if not base.is_dir():
-        return []
+        results: list[dict[str, Any]] = []
+    else:
+        candidates: list[Path] = []
+        for user_dir in sorted(base.iterdir()):
+            if not user_dir.is_dir() or user_dir.is_symlink():
+                continue
+            for sub in user_dir.iterdir():
+                if sub.is_dir() and not sub.is_symlink():
+                    candidates.append(sub)
+            if (user_dir / ".cache").is_dir():
+                for cache_sub in (user_dir / ".cache").iterdir():
+                    if cache_sub.is_dir() and not cache_sub.is_symlink():
+                        candidates.append(cache_sub)
 
-    candidates: list[Path] = []
-    for user_dir in sorted(base.iterdir()):
-        if not user_dir.is_dir() or user_dir.is_symlink():
-            continue
-        for sub in user_dir.iterdir():
-            if sub.is_dir() and not sub.is_symlink():
-                candidates.append(sub)
-        if (user_dir / ".cache").is_dir():
-            for cache_sub in (user_dir / ".cache").iterdir():
-                if cache_sub.is_dir() and not cache_sub.is_symlink():
-                    candidates.append(cache_sub)
-
-    results: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        future_map = {pool.submit(_compute_dir_size_fast, path): path for path in candidates}
-        for future in as_completed(future_map):
-            path = future_map[future]
-            dsize, asize, count = future.result()
-            results.append(
-                {
-                    "path": str(path),
-                    "user": path.relative_to(base).parts[0],
-                    "size_bytes": dsize,
-                    "apparent_bytes": asize,
-                    "size_human": format_bytes(dsize),
-                    "item_count": count,
-                }
-            )
+        results = []
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            future_map = {pool.submit(_compute_dir_size_fast, path): path for path in candidates}
+            for future in as_completed(future_map):
+                path = future_map[future]
+                dsize, asize, count = future.result()
+                results.append(
+                    {
+                        "path": str(path),
+                        "user": path.relative_to(base).parts[0],
+                        "size_bytes": dsize,
+                        "apparent_bytes": asize,
+                        "size_human": format_bytes(dsize),
+                        "item_count": count,
+                    }
+                )
 
     results.sort(key=lambda item: item["size_bytes"], reverse=True)
-    return results[:limit]
+    results = results[:limit]
+
+    if not cleanable_patterns:
+        for item in results:
+            item["protection_status"] = "NEUTRE"
+            item["protection_reason"] = "Aucun motif de nettoyage fourni pour ce scan."
+    else:
+        paths = protected_paths or ()
+        patterns = cleanable_patterns or ()
+        for item in results:
+            item["protection_status"], item["protection_reason"] = classify_path_status(
+                item["path"], paths, patterns
+            )
+
+    if not include_summary:
+        return results
+
+    ordered_paths = sorted(
+        (Path(item["path"]) for item in results), key=lambda path: len(path.parts)
+    )
+    summary_roots: list[Path] = []
+    for path in ordered_paths:
+        if not any(path.is_relative_to(parent) for parent in summary_roots):
+            summary_roots.append(path)
+
+    item_by_path = {Path(item["path"]): item for item in results}
+    total_bytes = sum(item_by_path[path]["size_bytes"] for path in summary_roots)
+    protected_bytes = sum(
+        item_by_path[path]["size_bytes"]
+        for path in summary_roots
+        if item_by_path[path]["protection_status"] == "PROTÉGÉ"
+    )
+
+    cleanable_matches: set[Path] = set()
+    for pattern in cleanable_patterns or ():
+        for match in glob.glob(os.path.expanduser(pattern)):
+            matched_path = Path(match)
+            if matched_path.is_symlink() or not matched_path.exists():
+                continue
+            if not any(matched_path.is_relative_to(root) for root in summary_roots):
+                continue
+            status, _ = classify_path_status(
+                str(matched_path), protected_paths or (), cleanable_patterns or ()
+            )
+            if status == "NETTOYABLE":
+                cleanable_matches.add(matched_path)
+
+    cleanable_roots: list[Path] = []
+    for path in sorted(cleanable_matches, key=lambda match: len(match.parts)):
+        if not any(path.is_relative_to(parent) for parent in cleanable_roots):
+            cleanable_roots.append(path)
+
+    cleanable_bytes = 0
+    for path in cleanable_roots:
+        if path.is_dir():
+            cleanable_bytes += _compute_dir_size_fast(path)[0]
+        else:
+            try:
+                stat = path.lstat()
+            except OSError:
+                continue
+            blocks = getattr(stat, "st_blocks", 0)
+            cleanable_bytes += blocks * 512 if blocks else stat.st_size
+
+    totals = {
+        "total_bytes": total_bytes,
+        "cleanable_bytes": cleanable_bytes,
+        "protected_bytes": protected_bytes,
+    }
+    totals["neutral_bytes"] = max(
+        0, totals["total_bytes"] - totals["cleanable_bytes"] - totals["protected_bytes"]
+    )
+    return {
+        "directories": results,
+        **totals,
+        "total_human": format_bytes(totals["total_bytes"]),
+        "cleanable_human": format_bytes(totals["cleanable_bytes"]),
+        "protected_human": format_bytes(totals["protected_bytes"]),
+        "neutral_human": format_bytes(totals["neutral_bytes"]),
+    }
