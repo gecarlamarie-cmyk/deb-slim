@@ -1,0 +1,12 @@
+Package: deb-slim
+Version: 1.0.0
+Section: admin
+Priority: optional
+Architecture: amd64
+Maintainer: deb-slim maintainers <maintainers@example.invalid>
+Depends: python3 (>= 3.11), python3-yaml, python3-fastapi, python3-uvicorn, python3-jinja2, python3-psutil
+Recommends: ncdu, desktop-file-utils
+Description: Nettoyage automatisé et sécurisé pour Debian 13 (trixie) + GNOME
+ Outil web headless (FastAPI + Jinja2) et CLI pour libérer de l'espace disque
+ sur des VM Debian 13 (trixie) multi-utilisateurs tout en préservant GNOME,
+ Brave, GitHub Copilot et Mistral Vibe.

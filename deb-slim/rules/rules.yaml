@@ -1,0 +1,336 @@
+# =============================================================================
+# deb-slim - Règles de nettoyage pour Debian 13 (trixie) + GNOME
+# Fichier installé dans /etc/deb-slim/rules.yaml (préservé à la mise à jour).
+# Éditable manuellement. Sauvegardez une copie avant modification.
+#
+# POLITIQUE PAR DÉFAUT : CONSERVATRICE
+# - Aucune règle destructive n'est cochée au premier lancement dans l'interface.
+# - Le mode DRY-RUN est actif par défaut (simulation avant toute suppression).
+# - Toute cible correspondant à protected_paths ou protected_packages est
+#   immédiatement BLOQUÉE / SKIPPED et ne peut jamais être supprimée.
+# =============================================================================
+
+version: 1
+os_target: "debian-13-trixie"
+
+# --- SECTION 1 : CACHES UTILISATEURS (safe, jetable) -------------------------
+# Pour chaque compte sous /home/*, vide uniquement les caches régénérables.
+# NE TOUCHE JAMAIS à ~/.config (cookies Brave, tokens gh, config Vibe).
+caches_users:
+  enabled: false  # CONSERVATEUR : désactivé par défaut
+  description: >
+    Vider les caches régénérables de chaque utilisateur.
+    NE TOUCHE PAS à ~/.config (cookies, tokens, sessions).
+  targets:
+    - id: "cache-uv"
+      pattern: "/home/*/.cache/uv"
+      action: "dir"
+      safe: true
+      reason: "Cache Python uv, régénéré automatiquement"
+      reclaim_estimate: "850 MB"
+    - id: "cache-playwright"
+      pattern: "/home/*/.cache/ms-playwright"
+      action: "dir"
+      safe: true
+      reason: "Cache navigateurs Playwright, re-téléchargé si besoin"
+      reclaim_estimate: "1.1 GB"
+    - id: "cache-copilot-sdk"
+      pattern: "/home/*/.cache/copilot-sdk"
+      action: "dir"
+      safe: true
+      reason: "Cache Copilot SDK, re-téléchargé si besoin"
+      reclaim_estimate: "240 MB"
+    - id: "cache-copilot-git"
+      pattern: "/home/*/.cache/github-copilot-git-*"
+      action: "dir"
+      safe: true
+      reason: "Cache binaire Copilot git"
+      reclaim_estimate: "120 MB"
+    - id: "cache-copilot-desktop"
+      pattern: "/home/*/.cache/copilot-desktop-gh-*"
+      action: "dir"
+      safe: true
+      reason: "Cache binaire Copilot desktop"
+      reclaim_estimate: "180 MB"
+    - id: "cache-brave-http"
+      pattern: "/home/*/.cache/BraveSoftware"
+      action: "dir"
+      safe: true
+      reason: "Cache HTTP Brave UNIQUEMENT (cookies intacts dans ~/.config/BraveSoftware)"
+      reclaim_estimate: "620 MB"
+    - id: "cache-mozilla"
+      pattern: "/home/*/.cache/mozilla"
+      action: "dir"
+      safe: true
+      reason: "Cache Firefox / Thunderbird"
+      reclaim_estimate: "190 MB"
+    - id: "cache-tracker3"
+      pattern: "/home/*/.cache/tracker3"
+      action: "dir"
+      safe: true
+      reason: "Index de recherche GNOME, reconstruit automatiquement"
+      reclaim_estimate: "145 MB"
+    - id: "cache-fontconfig"
+      pattern: "/home/*/.cache/fontconfig"
+      action: "dir"
+      safe: true
+      reason: "Cache polices système, régénéré"
+      reclaim_estimate: "28 MB"
+    - id: "cache-thumbnails"
+      pattern: "/home/*/.cache/thumbnails"
+      action: "dir"
+      safe: true
+      reason: "Miniatures fichiers GNOME, régénérées"
+      reclaim_estimate: "95 MB"
+    - id: "cache-pip"
+      pattern: "/home/*/.cache/pip"
+      action: "dir"
+      safe: true
+      reason: "Cache téléchargements pip Python"
+      reclaim_estimate: "310 MB"
+    - id: "cache-npm"
+      pattern: "/home/*/.cache/npm"
+      action: "dir"
+      safe: true
+      reason: "Cache HTTP npm"
+      reclaim_estimate: "180 MB"
+    - id: "user-trash"
+      pattern: "/home/*/.local/share/Trash/*"
+      action: "dir"
+      safe: true
+      reason: "Corbeille utilisateur"
+      reclaim_estimate: "260 MB"
+    - id: "user-npm-global"
+      pattern: "/home/*/.npm"
+      action: "dir"
+      safe: true
+      reason: "Cache global npm"
+      reclaim_estimate: "210 MB"
+    - id: "vibe-history"
+      pattern: "/home/*/.vibe/vibehistory"
+      action: "file"
+      safe: true
+      reason: "Historique conversations Vibe (NE TOUCHE PAS au code des dépôts)"
+      reclaim_estimate: "12 MB"
+
+  # Doublons AppImage / .deb déjà déployés dans /opt/github-copilot/ et /opt/Vibe/
+  duplicate_apps:
+    enabled: false  # CONSERVATEUR : désactivé par défaut
+    description: >
+      Supprimer les installateurs AppImage et .deb dupliqués dans Téléchargements
+      et Downloads lorsque l'application est déjà installée dans /opt.
+    patterns:
+      - id: "dup-fr-copilot-appimage"
+        pattern: "/home/*/Téléchargements/*[Cc]opilot*.AppImage"
+        reason: "Doublon AppImage Copilot (installé dans /opt/github-copilot/)"
+        reclaim_estimate: "190 MB"
+      - id: "dup-fr-vibe-appimage"
+        pattern: "/home/*/Téléchargements/*[Vv]ibe*.AppImage"
+        reason: "Doublon AppImage Vibe (installé dans /opt/Vibe/)"
+        reclaim_estimate: "165 MB"
+      - id: "dup-fr-vibe-deb"
+        pattern: "/home/*/Téléchargements/*[Vv]ibe*.deb"
+        reason: "Doublon paquet .deb Vibe (déjà installé)"
+        reclaim_estimate: "130 MB"
+      - id: "dup-en-copilot-appimage"
+        pattern: "/home/*/Downloads/*[Cc]opilot*.AppImage"
+        reason: "Doublon AppImage Copilot (installé dans /opt/github-copilot/)"
+        reclaim_estimate: "190 MB"
+      - id: "dup-en-vibe-appimage"
+        pattern: "/home/*/Downloads/*[Vv]ibe*.AppImage"
+        reason: "Doublon AppImage Vibe (installé dans /opt/Vibe/)"
+        reclaim_estimate: "165 MB"
+      - id: "dup-en-vibe-deb"
+        pattern: "/home/*/Downloads/*[Vv]ibe*.deb"
+        reason: "Doublon paquet .deb Vibe (déjà installé)"
+        reclaim_estimate: "130 MB"
+
+# --- SECTION 2 : INTERDICTIONS STRICTES (jamais touché) ----------------------
+# Toute règle (ajoutée manuellement ou par erreur) ciblant l'un de ces chemins
+# ou paquets sera automatiquement marquée BLOQUÉ et ignorée par le moteur.
+protected_paths:
+  - "~/.config/**"                    # Tokens gh, cookies Brave, config Vibe
+  - "/home/*/.config/**"              # Couverture multi-utilisateurs explicite
+  - "~/.local/share/keyrings/**"      # Trousseau GNOME (mots de passe / secrets)
+  - "/home/*/.local/share/keyrings/**"
+  - "~/.local/share/pki/**"           # Certificats NSS / PKI utilisateur
+  - "/home/*/.local/share/pki/**"
+  - "~/.git-credentials"              # Identifiants Git HTTPS
+  - "/home/*/.git-credentials"
+  - "~/.ssh/**"                       # Clés SSH privées et connues
+  - "/home/*/.ssh/**"
+  - "~/.vibe/config.toml"             # Configuration locale Mistral Vibe
+  - "/home/*/.vibe/config.toml"
+  - "~/.config/gh/**"                 # Token GitHub CLI (hosts.yml)
+  - "/home/*/.config/gh/**"
+  - "~/.config/BraveSoftware/**"      # Profil, favoris et cookies Brave
+  - "/home/*/.config/BraveSoftware/**"
+  - "~/.config/vibe/**"               # Session et préférences Vibe
+  - "/home/*/.config/vibe/**"
+
+protected_packages:
+  - "gnome-shell"                     # Shell GNOME principal
+  - "gdm3"                            # Gestionnaire de connexion graphique
+  - "nautilus"                        # Gestionnaire de fichiers GNOME
+  - "nautilus-data"                   # Données Nautilus
+  - "gnome-control-center-data"       # Paramètres GNOME
+  - "xserver-xorg-core"               # Serveur graphique Xorg
+  - "libc6"                           # Bibliothèque C critique
+  - "systemd"                         # Init et services système
+  - "bash"                            # Shell système
+  - "coreutils"                       # Commandes POSIX de base
+  - "network-manager"                 # Connectivité réseau
+  - "seahorse"                        # Interface trousseau GNOME
+  - "libwebkit2gtk*"                  # Moteur WebKit (GNOME / apps)
+  - "libmozjs*"                       # Moteur JS utilisé par gnome-shell
+  - "libllvm*"                        # Bibliothèques LLVM / Mesa
+  - "libicu*"                         # Support Unicode système
+  - "mesa-libgallium"                 # Accélération graphique Mesa
+
+# --- SECTION 3 : PAQUETS APT À SUPPRIMER (si présents) -----------------------
+# Chaque paquet est d'abord testé avec `apt-get remove --simulate <pkg>`.
+# Si la simulation menace gnome-shell, gdm3, nautilus ou tout paquet protégé,
+# la règle est marquée "SKIPPED (protège GNOME)" et NE SERA PAS supprimée.
+apt_packages:
+  enabled: false  # CONSERVATEUR : désactivé par défaut
+  description: >
+    Chaque paquet est d'abord testé avec apt-get remove --simulate.
+    Si la simulation menace un paquet protégé, la règle est SKIPPED.
+  packages:
+    - name: "locales-all"
+      reason: "Remplacer par locales ciblées (fr_FR.UTF-8, en_US.UTF-8)"
+      replace_with: "locales"
+      reclaim_estimate: "230 MB"
+    - name: "ibus-data"
+      reason: "Tables de saisie CJK/arabe, inutile si non utilisé"
+      reclaim_estimate: "145 MB"
+    - name: "gnome-user-docs"
+      reason: "Documentation locale GNOME"
+      reclaim_estimate: "68 MB"
+    - name: "pocketsphinx-en-us"
+      reason: "Modèle de reconnaissance vocale anglais"
+      reclaim_estimate: "42 MB"
+    - name: "orca"
+      reason: "Lecteur d'écran d'accessibilité"
+      reclaim_estimate: "24 MB"
+    - name: "speech-dispatcher"
+      reason: "Démon de synthèse vocale"
+      reclaim_estimate: "12 MB"
+    - name: "espeak-ng-data"
+      reason: "Données vocales eSpeak NG"
+      reclaim_estimate: "16 MB"
+    - name: "libflite1"
+      reason: "Bibliothèque de synthèse vocale Flite"
+      reclaim_estimate: "28 MB"
+    - name: "liblouis-data"
+      reason: "Tables de transcription braille"
+      reclaim_estimate: "18 MB"
+    - name: "libsane1"
+      reason: "Pilotes scanner SANE"
+      reclaim_estimate: "11 MB"
+    - name: "libsane-common"
+      reason: "Fichiers communs scanner SANE"
+      reclaim_estimate: "6 MB"
+    - name: "ipp-usb"
+      reason: "Support impression IPP via USB"
+      reclaim_estimate: "9 MB"
+    - name: "samba-libs"
+      reason: "Bibliothèques de partage réseau Windows SMB"
+      reclaim_estimate: "26 MB"
+    - name: "mythes-en-us"
+      reason: "Thésaurus anglais LibreOffice"
+      reclaim_estimate: "19 MB"
+    - name: "mythes-fr"
+      reason: "Thésaurus français LibreOffice"
+      reclaim_estimate: "8 MB"
+    - name: "fonts-urw-base35"
+      reason: "Polices PostScript URW Base35"
+      reclaim_estimate: "22 MB"
+    - name: "fonts-droid-fallback"
+      reason: "Polices fallback Android Droid"
+      reclaim_estimate: "14 MB"
+    - name: "fonts-dejavu-extra"
+      reason: "Variantes additionnelles de polices DejaVu"
+      reclaim_estimate: "11 MB"
+    - name: "xfonts-base"
+      reason: "Polices bitmap X11 héritées"
+      reclaim_estimate: "9 MB"
+    - name: "perl-tk"
+      reason: "Toolkit graphique Perl/Tk"
+      reclaim_estimate: "7 MB"
+    - name: "ifrench-gut"
+      reason: "Ancien dictionnaire français ispell"
+      reclaim_estimate: "4 MB"
+    - name: "7zip"
+      reason: "Archiveur 7z (si zip/unzip/tar suffisent)"
+      reclaim_estimate: "5 MB"
+
+# --- SECTION 4 : ANCIENS NOYAUX ----------------------------------------------
+# Liste via `dpkg -l 'linux-image-*' | grep ^ii`.
+# Conserve TOUJOURS le noyau courant (uname -r) + le plus récent des autres.
+kernels:
+  enabled: false  # CONSERVATEUR : désactivé par défaut
+  description: >
+    Garder le noyau courant (uname -r) + le plus récent des autres.
+    Supprimer le reste (linux-image-* et linux-headers-* correspondants).
+  keep_current: true
+  keep_one_backup: true
+
+# --- SECTION 5 : POST-TRAITEMENT GLOBAL --------------------------------------
+# Nettoyage des caches APT, dépendances orphelines et rotation journald.
+post_cleanup:
+  enabled: false  # CONSERVATEUR : désactivé par défaut
+  steps:
+    - id: "apt-autoremove"
+      command: "apt-get autoremove --purge -y"
+      reason: "Supprimer les dépendances APT devenues orphelines"
+      reclaim_estimate: "180 MB"
+    - id: "apt-clean"
+      command: "apt-get clean"
+      reason: "Vider /var/cache/apt/archives"
+      reclaim_estimate: "420 MB"
+    - id: "apt-lists"
+      command: "rm -rf /var/lib/apt/lists/*"
+      reason: "Supprimer les index APT (re-téléchargés au prochain apt update)"
+      reclaim_estimate: "95 MB"
+    - id: "journal-vacuum"
+      command: "journalctl --vacuum-time=7d"
+      reason: "Réduire les journaux systemd au-delà de 7 jours"
+      reclaim_estimate: "310 MB"
+    - id: "desktop-db"
+      command: "update-desktop-database /usr/share/applications"
+      reason: "Actualiser l'index des raccourcis GNOME pour tous les utilisateurs"
+      reclaim_estimate: "0 MB"
+
+# --- SECTION 6 : RACCOURCIS GLOBAUX (idempotent, non destructif) -------------
+# Rend Brave, GitHub Copilot et Mistral Vibe accessibles dans le menu GNOME
+# de TOUS les utilisateurs de la machine.
+desktop_files:
+  enabled: false  # Interface : aucune case cochée au 1er lancement (non destructif)
+  description: >
+    Crée ou normalise les fichiers .desktop globaux dans /usr/share/applications
+    et vérifie la validité avec desktop-file-validate.
+  github_copilot:
+    appimage_path: "/opt/github-copilot/GitHub-Copilot-linux-x64.AppImage"
+    icon_source: "/opt/github-copilot/squashfs-root/GitHub Copilot.png"
+    icon_dest: "/usr/share/pixmaps/github-copilot.png"
+    desktop_path: "/usr/share/applications/github-copilot.desktop"
+    desktop_content: |
+      [Desktop Entry]
+      Name=GitHub Copilot
+      Comment=Assistant de développement GitHub
+      Exec=/opt/github-copilot/GitHub-Copilot-linux-x64.AppImage
+      Icon=github-copilot
+      Terminal=false
+      Type=Application
+      Categories=Development;
+      StartupWMClass=github-copilot
+  vibe_fix:
+    description: >
+      Corriger tout fichier .desktop Vibe ayant une double extension
+      (.desktop.desktop) ou des espaces dans son nom de fichier.
+    search_patterns:
+      - "/usr/share/applications/*lechat*.desktop.desktop"
+      - "/usr/share/applications/*[Vv]ibe*.desktop.desktop"
+      - "/usr/share/applications/*[Vv]ibe* *.desktop"
+    target_name: "ai.mistral.lechat.desktop"

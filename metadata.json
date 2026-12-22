@@ -1,0 +1,6 @@
+{
+  "name": "deb-slim",
+  "description": "Outil automatisé et conservateur de nettoyage disque pour Debian 13 (trixie) + GNOME, avec paquet .deb, scanner ncdu/Python, règles YAML éditables et interface web headless.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

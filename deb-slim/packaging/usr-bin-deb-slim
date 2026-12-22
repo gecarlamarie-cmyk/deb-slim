@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PYTHONPATH="/usr/lib/deb-slim${PYTHONPATH:+:$PYTHONPATH}"
+exec /usr/bin/python3 -m deb_slim.cli "$@"

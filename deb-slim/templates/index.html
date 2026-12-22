@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>deb-slim — Maintenance Debian 13 (trixie) + GNOME</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">deb-slim</div>
+      <div class="meta-line">Debian 13 ({{ os_version }}) · v{{ version }}</div>
+      <nav class="nav" id="nav">
+        <button data-tab="dashboard" class="active">Dashboard</button>
+        <button data-tab="scan">Scan disque</button>
+        <button data-tab="rules">Règles</button>
+        <button data-tab="dryrun">Rapport dry-run</button>
+        <button data-tab="history">Historique</button>
+      </nav>
+      <div class="sidebar-footer">
+        <div>{{ rules_path }}</div>
+        <div class="mono">sha256: {{ rules_sha256 }}…</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div id="breadcrumb" class="breadcrumb">deb-slim / Dashboard</div>
+        <button id="btn-quick-dryrun" class="btn-primary">Simuler (dry-run)</button>
+      </header>
+
+      <section id="tab-dashboard" class="panel active">
+        <h1>Espace disque et utilisateurs</h1>
+        <p class="subtitle">Mode conservateur actif : GNOME, Brave, GitHub Copilot et Mistral Vibe sont préservés.</p>
+        <div id="disk-summary" class="metrics-row"></div>
+        <h2>Top 10 dossiers /home/*</h2>
+        <table class="data-table">
+          <thead>
+            <tr><th>Chemin</th><th>Utilisateur</th><th class="right">Éléments</th><th class="right">Taille</th></tr>
+          </thead>
+          <tbody id="top-home-body"></tbody>
+        </table>
+      </section>
+
+      <section id="tab-scan" class="panel">
+        <div class="row-between">
+          <div>
+            <h1>Scanner hiérarchique</h1>
+            <p class="subtitle">Moteur Python pur multi-threadé avec fallback automatique vers <code>ncdu -o</code>.</p>
+          </div>
+          <div class="controls">
+            <input id="scan-path" type="text" value="/home" class="input">
+            <button id="btn-scan" class="btn-primary">Scanner</button>
+          </div>
+        </div>
+        <div id="scan-meta" class="meta-line"></div>
+        <div id="scan-breadcrumb" class="breadcrumb-nav"></div>
+        <table class="data-table">
+          <thead>
+            <tr><th>Entrée</th><th class="right">Éléments</th><th class="right">Taille</th></tr>
+          </thead>
+          <tbody id="scan-body"></tbody>
+        </table>
+      </section>
+
+      <section id="tab-rules" class="panel">
+        <div class="row-between">
+          <div>
+            <h1>Règles de nettoyage</h1>
+            <p class="subtitle">Aucune règle n'est cochée au premier lancement. Cochez manuellement avant simulation.</p>
+          </div>
+          <div class="controls">
+            <span id="selected-counter" class="meta-line">0 règle cochée</span>
+            <button id="btn-clear-rules" class="btn-secondary">Tout décocher</button>
+          </div>
+        </div>
+        <div id="rules-container"></div>
+      </section>
+
+      <section id="tab-dryrun" class="panel">
+        <div class="row-between">
+          <div>
+            <h1>Rapport dry-run</h1>
+            <p class="subtitle">Vérification préalable avant suppression effective, incluant la simulation APT.</p>
+          </div>
+          <div class="controls">
+            <button id="btn-run-dryrun" class="btn-secondary">Actualiser dry-run</button>
+            <button id="btn-apply-real" class="btn-danger">APPLIQUER</button>
+          </div>
+        </div>
+        <div id="dryrun-summary" class="metrics-row"></div>
+        <table class="data-table">
+          <thead>
+            <tr><th>Décision</th><th>Cible</th><th>Statut</th><th class="right">Estimation</th></tr>
+          </thead>
+          <tbody id="dryrun-body"></tbody>
+        </table>
+      </section>
+
+      <section id="tab-history" class="panel">
+        <h1>Historique des exécutions</h1>
+        <p class="subtitle">Journal persisté dans <code>/var/log/deb-slim.log</code> et <code>deb-slim-history.jsonl</code>.</p>
+        <table class="data-table">
+          <thead>
+            <tr><th>Horodatage</th><th>Mode</th><th class="right">Sélection</th><th class="right">Traités</th><th class="right">Ignorés</th><th class="right">Volume</th></tr>
+          </thead>
+          <tbody id="history-body"></tbody>
+        </table>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+[Unit]
+Description=deb-slim — Maintenance disque Debian 13 (trixie) + GNOME
+After=network.target local-fs.target
+ConditionPathExists=/etc/deb-slim/rules.yaml
+
+[Service]
+Type=simple
+WorkingDirectory=/usr/lib/deb-slim
+Environment=PYTHONPATH=/usr/lib/deb-slim
+ExecStart=/usr/bin/python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:/var/log/deb-slim.log
+StandardError=append:/var/log/deb-slim.log
+
+[Install]
+WantedBy=multi-user.target
