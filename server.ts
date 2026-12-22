@@ -14,7 +14,13 @@ const DEB_SHA_PATH = path.join(REPO_ROOT, 'dist', 'deb-slim_1.0.0_amd64.deb.sha2
 const PORT = Number(process.env.PORT || 3000);
 
 const IGNORED_DIRS = new Set(['build', '__pycache__', '.pytest_cache', '.git']);
-const ROOT_EXTRA_FILES = new Set(['install.sh', 'Makefile', 'README.md']);
+const ROOT_EXTRA_FILES = new Set([
+  'install.sh',
+  'Makefile',
+  'README.md',
+  'CONTEXT.md',
+  'CHANGELOG.md',
+]);
 
 interface RepoFileEntry {
   path: string;
@@ -215,6 +221,8 @@ async function createServer() {
       'install.sh',
       'Makefile',
       'README.md',
+      'CONTEXT.md',
+      'CHANGELOG.md',
       'deb-slim',
     ];
     const child = execFile('tar', args, { cwd: __dirname, maxBuffer: 20 * 1024 * 1024 });
