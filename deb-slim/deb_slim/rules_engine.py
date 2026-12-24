@@ -21,6 +21,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from deb_slim.meta_detector import (
+    GNOME_CRITICAL_PACKAGES,
+    META_PACKAGES,
+    detect_meta_packages,
+    get_blocked_apt_rules,
+    is_gnome_meta_present,
+)
 from deb_slim.version import resolve_rules_path
 
 try:
@@ -217,6 +224,148 @@ def classify_path_status(
             )
 
     return "NEUTRE", "Aucune règle de protection ou de nettoyage ne correspond à ce dossier."
+
+
+def compute_blocked_rules(
+    apt_rule_targets: list[str],
+    config: dict[str, Any],
+    meta_packages: list[str] | None = None,
+) -> dict[str, str]:
+    """Détermine quelles règles apt sont bloquées par la présence de méta-paquets.
+
+    Une règle apt est bloquée si :
+    - Au moins un méta-paquet GNOME/KDE est installé (detect_meta_packages)
+    - ET gnome_minimal.enabled == false dans le config
+    - ET la règle cible un paquet dépendant du méta-paquet
+
+    Retourne {rule_target: meta_package_responsible}.
+    """
+    gnome_minimal_cfg = config.get("gnome_minimal") or {}
+    gnome_minimal_enabled = bool(gnome_minimal_cfg.get("enabled", False))
+
+    # Si gnome_minimal est activé, aucune règle n'est bloquée par les méta
+    if gnome_minimal_enabled:
+        return {}
+
+    if meta_packages is None:
+        meta_packages = detect_meta_packages()
+    if not meta_packages:
+        return {}
+
+    return get_blocked_apt_rules(apt_rule_targets, meta_packages)
+
+
+def get_gnome_minimal_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Extrait et normalise la configuration gnome_minimal depuis rules.yaml."""
+    cfg = config.get("gnome_minimal") or {}
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "description": str(cfg.get("description", "")),
+        "meta_packages": list(cfg.get("meta_packages") or [
+            "gnome", "gnome-core", "task-gnome-desktop", "task-desktop",
+        ]),
+        "preserve_always": list(cfg.get("preserve_always") or list(GNOME_CRITICAL_PACKAGES)),
+        "cascade_estimate": bool(cfg.get("cascade_estimate", True)),
+        "requires_reboot": bool(cfg.get("requires_reboot", True)),
+    }
+
+
+def simulate_gnome_minimal(
+    meta_packages: list[str] | None = None,
+    preserve_always: list[str] | None = None,
+    protected_packages: list[str] | tuple[str, ...] = DEFAULT_PROTECTED_PACKAGES,
+) -> dict[str, Any]:
+    """Simule la suppression des méta-paquets GNOME avec apt-get remove --simulate.
+
+    Vérifie qu'aucun paquet de preserve_always n'apparaît dans la simulation.
+    Retourne un dict avec la liste des paquets à supprimer par cascade.
+    """
+    if meta_packages is None:
+        meta_packages = detect_meta_packages()
+    if not meta_packages:
+        return {
+            "safe": True,
+            "blocked": False,
+            "meta_packages": [],
+            "to_remove": [],
+            "conflicts": [],
+            "reason": "Aucun méta-paquet détecté",
+            "raw_output": "",
+        }
+
+    if preserve_always is None:
+        preserve_always = list(GNOME_CRITICAL_PACKAGES)
+
+    # Vérification préalable : les méta-paquets eux-mêmes ne doivent pas être protégés
+    for meta in meta_packages:
+        blocked, reason = is_package_protected(meta, protected_packages)
+        if blocked:
+            return {
+                "safe": False,
+                "blocked": True,
+                "meta_packages": meta_packages,
+                "to_remove": [],
+                "conflicts": [meta],
+                "reason": f"Méta-paquet protégé : {meta} ({reason})",
+                "raw_output": "",
+            }
+
+    try:
+        proc = subprocess.run(
+            ["apt-get", "remove", "--simulate", *meta_packages],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (FileNotFoundError, subprocess.SubprocessError) as exc:
+        return {
+            "safe": False,
+            "blocked": True,
+            "meta_packages": meta_packages,
+            "to_remove": [],
+            "conflicts": [],
+            "reason": f"Erreur simulation apt : {exc}",
+            "raw_output": "",
+        }
+
+    output = f"{proc.stdout}\n{proc.stderr}".strip()
+    removed = parse_apt_simulate_removals(output)
+
+    # Vérification critique : aucun paquet de preserve_always dans la liste
+    conflicts: list[str] = []
+    for pkg in removed:
+        clean_pkg = pkg.split(":")[0].strip().lower()
+        for preserve in preserve_always:
+            if fnmatch.fnmatch(clean_pkg, preserve.lower()):
+                conflicts.append(pkg)
+                break
+        # Également vérifier contre protected_packages
+        blocked, _ = is_package_protected(pkg, protected_packages)
+        if blocked and pkg not in conflicts:
+            conflicts.append(pkg)
+
+    if conflicts:
+        return {
+            "safe": False,
+            "blocked": True,
+            "meta_packages": meta_packages,
+            "to_remove": removed,
+            "conflicts": conflicts,
+            "reason": f"La simulation menace des paquets critiques : {', '.join(conflicts)}",
+            "raw_output": output,
+        }
+
+    return {
+        "safe": True,
+        "blocked": False,
+        "meta_packages": meta_packages,
+        "to_remove": removed,
+        "conflicts": [],
+        "reason": f"Simulation OK : {len(removed)} paquet(s) seraient retirés par cascade",
+        "raw_output": output,
+    }
 
 
 def is_package_protected(
@@ -424,6 +573,30 @@ def build_rules_list(config: dict[str, Any]) -> list[RuleItem]:
     protected_packages = list(config.get("protected_packages") or DEFAULT_PROTECTED_PACKAGES)
     rules: list[RuleItem] = []
 
+    # 0. Mode GNOME minimal (doit s'exécuter EN PREMIER avant les autres règles apt)
+    gnome_minimal_cfg = get_gnome_minimal_config(config)
+    if gnome_minimal_cfg["enabled"]:
+        detected_meta = detect_meta_packages()
+        rules.append(
+            RuleItem(
+                id="gnome-minimal",
+                category="gnome_minimal",
+                action="gnome_minimal",
+                target=", ".join(gnome_minimal_cfg["meta_packages"]),
+                safe=True,
+                description=gnome_minimal_cfg["description"],
+                reclaim_estimate="~2-3 GB (cascade)",
+                risk=RISK_WARN,
+                enabled=False,
+                extra={
+                    "meta_packages": gnome_minimal_cfg["meta_packages"],
+                    "preserve_always": gnome_minimal_cfg["preserve_always"],
+                    "requires_reboot": gnome_minimal_cfg["requires_reboot"],
+                    "detected_meta": detected_meta,
+                },
+            )
+        )
+
     # 1. Caches utilisateurs
     caches_cfg = config.get("caches_users") or {}
     for idx, entry in enumerate(caches_cfg.get("targets") or []):
@@ -475,11 +648,22 @@ def build_rules_list(config: dict[str, Any]) -> list[RuleItem]:
 
     # 2. Paquets APT
     apt_cfg = config.get("apt_packages") or {}
-    for entry in apt_cfg.get("packages") or []:
+    apt_entries = apt_cfg.get("packages") or []
+    apt_targets = [str(e.get("name", "")).strip() for e in apt_entries if e.get("name")]
+    meta_blocked = compute_blocked_rules(apt_targets, config)
+    for entry in apt_entries:
         pkg_name = str(entry.get("name", "")).strip()
         if not pkg_name:
             continue
         blocked, reason = is_package_protected(pkg_name, protected_packages)
+        # Blocage supplémentaire : dépendance d'un méta-paquet détecté
+        meta_blocked_by = meta_blocked.get(pkg_name)
+        if meta_blocked_by and not blocked:
+            blocked = True
+            reason = (
+                f"Dépendance du méta-paquet '{meta_blocked_by}' détecté. "
+                f"Activez le mode 'GNOME minimal' pour débloquer."
+            )
         rules.append(
             RuleItem(
                 id=f"apt-{pkg_name}",

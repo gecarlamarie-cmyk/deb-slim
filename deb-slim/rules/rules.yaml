@@ -187,10 +187,52 @@ protected_packages:
   - "libicu*"                         # Support Unicode système
   - "mesa-libgallium"                 # Accélération graphique Mesa
 
+# --- SECTION 2.5 : MODE GNOME MINIMAL ----------------------------------------
+# Supprime les méta-paquets GNOME (qui ne contiennent AUCUN binaire, uniquement
+# des dépendances) pour permettre le nettoyage des dépendances inutilisées.
+# ⚠️ NE supprime PAS gnome-shell, gdm3, nautilus, gnome-control-center.
+# ⚠️ NÉCESSITE UN REDÉMARRAGE après application.
+# 🔒 CONSERVATEUR : désactivé par défaut. Activez uniquement si vous savez
+#    ce que vous faites et avez créé un snapshot de restauration.
+gnome_minimal:
+  enabled: false  # CONSERVATEUR : désactivé par défaut
+  description: >
+    Supprime les méta-paquets GNOME (gnome, gnome-core, task-gnome-desktop,
+    task-desktop) pour permettre le nettoyage des dépendances inutilisées
+    (LibreOffice, Evolution, Rygel, sane, speech-dispatcher, etc.).
+    NE supprime PAS gnome-shell, gdm3, nautilus, gnome-control-center.
+    Nécessite un redémarrage après application.
+  meta_packages:
+    - "gnome"
+    - "gnome-core"
+    - "task-gnome-desktop"
+    - "task-desktop"
+  preserve_always:  # JAMAIS supprimés, même avec ce mode
+    - "gnome-shell"
+    - "gdm3"
+    - "gdm"
+    - "nautilus"
+    - "gnome-control-center"
+    - "gnome-control-center-data"
+    - "nautilus-data"
+    - "xdg-desktop-portal-gnome"
+    - "gnome-session"
+    - "gnome-session-bin"
+    - "network-manager"
+    - "seahorse"
+    - "gnome-shell-common"
+    - "gnome-settings-daemon"
+    - "gnome-settings-daemon-common"
+    - "mutter"
+  cascade_estimate: true  # afficher combien de paquets seront retirés
+  requires_reboot: true
+
 # --- SECTION 3 : PAQUETS APT À SUPPRIMER (si présents) -----------------------
 # Chaque paquet est d'abord testé avec `apt-get remove --simulate <pkg>`.
 # Si la simulation menace gnome-shell, gdm3, nautilus ou tout paquet protégé,
 # la règle est marquée "SKIPPED (protège GNOME)" et NE SERA PAS supprimée.
+# ⚠️ Si un méta-paquet GNOME est détecté ET gnome_minimal.enabled = false,
+#    les règles ciblant ses dépendances sont marquées BLOQUÉ.
 apt_packages:
   enabled: false  # CONSERVATEUR : désactivé par défaut
   description: >

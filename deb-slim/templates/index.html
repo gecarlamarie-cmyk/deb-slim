@@ -18,6 +18,7 @@
         <button data-tab="scan">Scan disque</button>
         <button data-tab="rules">Règles</button>
         <button data-tab="dryrun">Rapport dry-run</button>
+        <button data-tab="snapshots">Snapshots</button>
         <button data-tab="history">Historique</button>
         <button data-tab="config">Configuration</button>
       </nav>
@@ -34,6 +35,7 @@
       </header>
 
       <section id="tab-dashboard" class="panel active">
+        <div id="meta-warning-banner" class="dash-warning hidden" role="alert" style="background: #fee2e2; border: 2px solid #dc2626; color: #991b1b; padding: 12px; border-radius: 8px; margin-bottom: 16px;"></div>
         <h1>Espace disque et utilisateurs</h1>
         <p class="subtitle">Mode conservateur actif : GNOME, Brave, GitHub Copilot et Mistral Vibe sont préservés.</p>
         <div id="disk-summary" class="metrics-row"></div>
@@ -122,6 +124,25 @@
             <tr><th>Décision</th><th>Cible</th><th>Statut</th><th class="right">Estimation</th></tr>
           </thead>
           <tbody id="dryrun-body"></tbody>
+        </table>
+      </section>
+
+      <section id="tab-snapshots" class="panel">
+        <div class="row-between">
+          <div>
+            <h1>Snapshots de restauration</h1>
+            <p class="subtitle">Snapshots dpkg créés automatiquement avant chaque application. Restaurables en cas de problème.</p>
+          </div>
+          <div class="controls">
+            <button id="btn-refresh-snapshots" class="btn-secondary">Actualiser</button>
+          </div>
+        </div>
+        <div id="snapshots-summary" class="metrics-row"></div>
+        <table class="data-table">
+          <thead>
+            <tr><th>Timestamp</th><th>Version</th><th class="right">Âge</th><th>Badge</th><th>Règles appliquées</th><th>Actions</th></tr>
+          </thead>
+          <tbody id="snapshots-body"></tbody>
         </table>
       </section>
 

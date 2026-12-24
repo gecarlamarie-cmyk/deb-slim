@@ -10,6 +10,11 @@ if [ ! -f /etc/deb-slim/rules.yaml ] && [ -f /usr/share/deb-slim/rules.yaml ]; t
   chmod 0644 /etc/deb-slim/rules.yaml
 fi
 
+# Créer le dossier de snapshots avec les bonnes permissions
+mkdir -p /var/backups/deb-slim
+chown root:adm /var/backups/deb-slim 2>/dev/null || true
+chmod 0750 /var/backups/deb-slim 2>/dev/null || true
+
 # Créer le fichier de log et restreindre les permissions
 touch /var/log/deb-slim.log
 chmod 640 /var/log/deb-slim.log || true
@@ -23,6 +28,7 @@ fi
 
 echo "deb-slim installé. Interface web : http://localhost:8000"
 echo "Fichier de règles : /etc/deb-slim/rules.yaml (préservé à l'upgrade)"
-echo "CLI : deb-slim scan"
+echo "Snapshots : /var/backups/deb-slim/"
+echo "CLI : deb-slim scan | deb-slim status | deb-slim restore"
 
 exit 0

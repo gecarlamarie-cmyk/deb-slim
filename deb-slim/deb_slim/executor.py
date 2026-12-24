@@ -10,6 +10,7 @@ from typing import Any
 
 from deb_slim.desktop_fixer import ensure_github_copilot_desktop, fix_vibe_desktop_files
 from deb_slim.logger import get_logger, record_run
+from deb_slim.meta_detector import detect_meta_packages
 from deb_slim.rules_engine import (
     DEFAULT_PROTECTED_PACKAGES,
     DEFAULT_PROTECTED_PATHS,
@@ -20,7 +21,9 @@ from deb_slim.rules_engine import (
     list_installed_kernel_packages,
     select_kernels_to_remove,
     simulate_apt_remove,
+    simulate_gnome_minimal,
 )
+from deb_slim.snapshot import create_snapshot, rotate_snapshots
 from scanner.disk_scanner import format_bytes
 
 
@@ -60,11 +63,37 @@ def run_rules(
     dry_run: bool = True,
     protected_paths: list[str] | tuple[str, ...] = DEFAULT_PROTECTED_PATHS,
     protected_packages: list[str] | tuple[str, ...] = DEFAULT_PROTECTED_PACKAGES,
+    create_snapshot_before_apply: bool = True,
 ) -> dict[str, Any]:
-    """Exécute un rapport dry-run ou une application réelle sur les règles cochées."""
+    """Exécute un rapport dry-run ou une application réelle sur les règles cochées.
+
+    Avant toute application réelle (dry_run=False), un snapshot dpkg est créé
+    automatiquement dans /var/backups/deb-slim/ pour permettre la restauration.
+    """
     logger = get_logger()
     mode = "DRY-RUN" if dry_run else "APPLY"
     logger.info("Démarrage %s — %d règle(s) sélectionnée(s)", mode, len(selected_ids))
+
+    # Rotation des snapshots anciens au démarrage
+    if not dry_run:
+        try:
+            removed = rotate_snapshots()
+            if removed:
+                logger.info("Rotation snapshots : %d ancien(s) supprimé(s)", len(removed))
+        except Exception as exc:
+            logger.warning("Erreur rotation snapshots : %s", exc)
+
+    # Création du snapshot AVANT toute application réelle
+    snapshot_path: str | None = None
+    if not dry_run and create_snapshot_before_apply and selected_ids:
+        try:
+            enabled_rules = [r.to_dict() for r in rules if r.id in selected_ids]
+            meta_path = create_snapshot(enabled_rules=enabled_rules)
+            snapshot_path = str(meta_path)
+            logger.info("Snapshot créé : %s", snapshot_path)
+        except Exception as exc:
+            logger.error("Échec création snapshot : %s", exc)
+            # Ne pas bloquer l'application si le snapshot échoue, mais logger
 
     items: list[dict[str, Any]] = []
     total_bytes = 0
@@ -152,6 +181,73 @@ def run_rules(
                     "detail": rule.description,
                 }
             )
+            continue
+
+        if rule.action == "gnome_minimal":
+            meta_packages = rule.extra.get("meta_packages", [])
+            preserve_always = rule.extra.get("preserve_always", [])
+            sim = simulate_gnome_minimal(
+                meta_packages=meta_packages,
+                preserve_always=preserve_always,
+                protected_packages=protected_packages,
+            )
+            if sim["blocked"] or not sim["safe"]:
+                skipped_count += 1
+                logger.warning("SKIPPED gnome_minimal : %s", sim["reason"])
+                items.append({
+                    "id": rule.id,
+                    "category": rule.category,
+                    "target": rule.target,
+                    "decision": "BLOQUÉ",
+                    "status": "SKIPPED (paquets critiques menacés)",
+                    "bytes": 0,
+                    "size_human": "0 B",
+                    "detail": sim["reason"],
+                    "simulation": sim.get("raw_output", ""),
+                })
+                continue
+
+            if not sim["to_remove"]:
+                skipped_count += 1
+                items.append({
+                    "id": rule.id,
+                    "category": rule.category,
+                    "target": rule.target,
+                    "decision": "IGNORÉ",
+                    "status": "Aucun méta-paquet à supprimer",
+                    "bytes": 0,
+                    "size_human": "0 B",
+                    "detail": sim["reason"],
+                    "simulation": sim.get("raw_output", ""),
+                })
+                continue
+
+            if not dry_run:
+                # Suppression réelle des méta-paquets
+                proc = subprocess.run(
+                    ["apt-get", "remove", "-y", *meta_packages],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    logger.error("Échec suppression méta-paquets : %s", proc.stderr)
+
+            removed_count += 1
+            reboot_note = " ⚠️ REDÉMARRAGE REQUIS" if rule.extra.get("requires_reboot") else ""
+            items.append({
+                "id": rule.id,
+                "category": rule.category,
+                "target": rule.target,
+                "decision": "SUPPRIMÉ" if not dry_run else "À SUPPRIMER",
+                "status": f"Cascade : {len(sim['to_remove'])} paquet(s){reboot_note}",
+                "bytes": 0,
+                "size_human": rule.reclaim_estimate,
+                "detail": sim["reason"],
+                "simulation": sim.get("raw_output", ""),
+                "cascade_packages": sim["to_remove"],
+            })
             continue
 
         if rule.action == "apt":
@@ -323,6 +419,7 @@ def run_rules(
         "kept_count": kept_count,
         "reclaimed_bytes": total_bytes,
         "reclaimed_human": format_bytes(total_bytes),
+        "snapshot_path": snapshot_path,
         "items": items,
     }
     record_run(

@@ -3,6 +3,39 @@
 Toutes les modifications notables de **deb-slim** sont consignées dans ce fichier.
 Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et [Semantic Versioning](https://semver.org/lang/fr/).
 
+## [1.1.0] — 2026-12-24
+
+### Ajouté
+- **Feature 1 — Détection des méta-paquets** (`deb_slim/meta_detector.py`) :
+  - Détection des méta-paquets GNOME/KDE (`gnome`, `gnome-core`, `task-gnome-desktop`, `task-desktop`, etc.) via `dpkg-query`.
+  - Blocage automatique des règles `apt_packages` qui ciblent les dépendances des méta-paquets détectés (evolution, libreoffice, sane, etc.) tant que `gnome_minimal.enabled = false`.
+  - API `GET /api/meta-packages` et infos dans `/api/dashboard`, `/api/rules`.
+- **Feature 2 — Mode GNOME minimal** :
+  - Nouvelle section `gnome_minimal` dans `rules.yaml` (désactivée par défaut, politique conservatrice).
+  - Suppression des méta-paquets en premier, avec simulation `apt-get remove --simulate` obligatoire.
+  - Vérification critique : `gnome-shell`, `gdm3`, `nautilus`, etc. ne doivent JAMAIS apparaître dans la cascade de suppression.
+  - Règle `gnome-minimal` dans le moteur de règles avec action dédiée dans l'exécuteur.
+- **Feature 3 — Snapshots dpkg** (`deb_slim/snapshot.py`) :
+  - Création automatique d'un snapshot avant chaque application réelle (3 fichiers : `packages-*.tsv`, `manual-*.txt`, `meta-*.json`).
+  - Stockage dans `/var/backups/deb-slim/` (permissions `root:adm` / `0750` via `postinst`).
+  - Rotation automatique des snapshots de plus de 30 jours.
+  - Badges de fraîcheur : 🟢 récent (<7j), 🟡 ancien (7-30j), 🔴 expiré (>30j).
+  - API `GET /api/snapshots` et onglet UI « Snapshots ».
+- **Feature 4 — Restauration** (`deb_slim/restore.py`) :
+  - CLI `deb-slim restore` avec `--list`, `--snapshot <timestamp>`, `--dry-run`, `--apply`.
+  - Calcul de la diff entre snapshot et état actuel, exclusion systématique des `protected_packages`.
+  - Simulation `apt-get install --simulate` avant toute réinstallation réelle.
+  - API `POST /api/restore`.
+- **CLI étendu** : nouvelles commandes `status`, `snapshots`, `restore`. `--version` affiche désormais les méta-paquets détectés et le statut du mode GNOME minimal.
+- **Tests** : 4 nouveaux fichiers de tests (`test_meta_detector.py`, `test_snapshot.py`, `test_restore.py`, `test_gnome_minimal.py`) — 39 tests supplémentaires.
+
+### Modifié
+- `deb_slim/rules_engine.py` : ajout de `compute_blocked_rules()`, `get_gnome_minimal_config()`, `simulate_gnome_minimal()`, intégration du blocage par méta-paquets dans `build_rules_list()`.
+- `deb_slim/executor.py` : création automatique de snapshot avant apply, rotation des snapshots, handler pour l'action `gnome_minimal`.
+- `app/main.py` : nouvelles routes `/api/meta-packages`, `/api/snapshots`, `/api/restore`.
+- `templates/index.html` : bandeau warning rouge pour méta-paquets détectés, nouvel onglet « Snapshots ».
+- `packaging/DEBIAN/postinst` : création de `/var/backups/deb-slim/` avec permissions `root:adm` / `0750`.
+
 ## [Unreleased]
 
 ### Modifié

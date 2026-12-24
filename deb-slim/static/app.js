@@ -87,11 +87,13 @@
       scan: "Scan disque",
       rules: "Règles",
       dryrun: "Rapport dry-run",
+      snapshots: "Snapshots",
       history: "Historique",
       config: "Configuration",
     };
     document.getElementById("breadcrumb").textContent = `deb-slim / ${labels[tab] || tab}`;
     if (tab === "history") loadHistory();
+    if (tab === "snapshots") loadSnapshots();
     if (tab === "config" && !document.getElementById("yaml-editor").value) loadRawYaml();
   }
 
@@ -435,6 +437,132 @@
     }
   }
 
+  async function loadMetaPackages() {
+    try {
+      const data = await apiFetch("/api/meta-packages");
+      const banner = document.getElementById("meta-warning-banner");
+      if (!banner) return;
+
+      if (data.installed && data.installed.length > 0 && data.has_gnome_meta) {
+        const versions = data.installed_with_versions || [];
+        const versionStr = versions.map(v => `${v.name} (v${v.version})`).join(", ");
+        const blockedCount = (data.blocked_rules || []).length;
+        const gnomeMinimalEnabled = data.gnome_minimal_enabled;
+
+        if (!gnomeMinimalEnabled) {
+          banner.innerHTML = `
+            <strong>⚠️ Méta-paquet détecté : ${escapeHtml(versionStr)}</strong><br>
+            Les règles apt qui ciblent ses dépendances (${blockedCount} règle(s)) sont
+            <strong>BLOQUÉES</strong> par défaut pour protéger GNOME.<br>
+            Activez le mode <strong>« GNOME minimal »</strong> dans la configuration
+            pour les débloquer (nécessite un redémarrage).
+          `;
+          banner.classList.remove("hidden");
+        } else {
+          banner.innerHTML = `
+            <strong>ℹ️ Mode GNOME minimal ACTIVÉ</strong><br>
+            Méta-paquets détectés : ${escapeHtml(versionStr)}<br>
+            Les règles apt dépendantes sont débloquées. ⚠️ Redémarrage requis après application.
+          `;
+          banner.style.background = "#fef3c7";
+          banner.style.borderColor = "#d97706";
+          banner.style.color = "#92400e";
+          banner.classList.remove("hidden");
+        }
+      } else {
+        banner.classList.add("hidden");
+      }
+    } catch {
+      // Ignorer les erreurs de chargement du banner
+    }
+  }
+
+  async function loadSnapshots() {
+    try {
+      const data = await apiFetch("/api/snapshots");
+      const tbody = document.getElementById("snapshots-body");
+      const summary = document.getElementById("snapshots-summary");
+      if (!tbody) return;
+
+      const snapshots = data.snapshots || [];
+      if (summary) {
+        summary.innerHTML = `
+          <div class="metric-card"><div class="metric-value">${snapshots.length}</div><div class="metric-label">Snapshot(s)</div></div>
+          <div class="metric-card"><div class="metric-value" style="font-size:0.9rem;">${data.latest || "—"}</div><div class="metric-label">Plus récent</div></div>
+        `;
+      }
+
+      if (snapshots.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:#6b7280; padding: 24px;">
+         Aucun snapshot disponible. Les snapshots sont créés automatiquement avant chaque application réelle.
+        </td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = snapshots.map(s => {
+        const badgeEmoji = { recent: "🟢", old: "🟡", expired: "🔴" }[s.badge] || "⚪";
+        const badgeLabel = { recent: "Récent", old: "Ancien", expired: "Expiré" }[s.badge] || s.badge;
+        const rulesStr = (s.rules_applied || []).join(", ") || "—";
+        const canRestore = s.badge !== "expired" && s.packages_file;
+        return `
+          <tr>
+            <td class="mono">${escapeHtml(s.timestamp)}</td>
+            <td>${escapeHtml(s.deb_slim_version)}</td>
+            <td class="right">${s.age_days}j</td>
+            <td><span class="protection-badge">${badgeEmoji} ${badgeLabel}</span></td>
+            <td>${escapeHtml(rulesStr)}</td>
+            <td>
+              ${canRestore ? `<button class="btn-secondary btn-restore" data-timestamp="${escapeHtml(s.timestamp)}" data-dry-run="true">Dry-run</button>
+              <button class="btn-danger btn-restore" data-timestamp="${escapeHtml(s.timestamp)}" data-dry-run="false">Restaurer</button>` : "<span style='color:#9ca3af'>—</span>"}
+            </td>
+          </tr>
+        `;
+      }).join("");
+
+      // Bind restore buttons
+      tbody.querySelectorAll(".btn-restore").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const timestamp = btn.dataset.timestamp;
+          const dryRun = btn.dataset.dryRun === "true";
+          restoreSnapshot(timestamp, dryRun);
+        });
+      });
+    } catch {
+      // Toast déjà affiché
+    }
+  }
+
+  async function restoreSnapshot(timestamp, dryRun) {
+    const action = dryRun ? "simulation" : "RESTAURATION RÉELLE";
+    if (!dryRun) {
+      const confirmed = confirm(
+        `⚠️ CONFIRMATION\n\nVous allez RÉINSTALLER les paquets manquants depuis le snapshot ${timestamp}.\n\nCette action modifiera le système. Continuer ?`
+      );
+      if (!confirmed) return;
+    }
+
+    showToast(`Lancement de ${action} pour ${timestamp}…`, "info");
+    try {
+      const data = await apiFetch("/api/restore", {
+        method: "POST",
+        body: JSON.stringify({ snapshot: timestamp, dry_run: dryRun }),
+      });
+
+      if (data.status === "DRY_RUN_OK") {
+        showToast(`Simulation OK : ${data.count} paquet(s) seraient réinstallés`, "success");
+        alert(`Simulation de restauration\n\n${data.reason}\n\nPaquets à réinstaller (${data.count}) :\n${(data.packages || []).slice(0, 30).join("\n")}${(data.packages || []).length > 30 ? "\n... et " + (data.packages.length - 30) + " autres" : ""}`);
+      } else if (data.status === "RESTORED") {
+        showToast(`Restauration terminée : ${data.count} paquet(s) réinstallé(s)`, "success");
+      } else if (data.status === "BLOCKED") {
+        showToast(`BLOQUÉ : ${data.reason}`, "error");
+      } else {
+        showToast(`Erreur : ${data.reason || data.status}`, "error");
+      }
+    } catch {
+      // Toast d'erreur déjà affiché
+    }
+  }
+
   // Navigation & bindings
   document.querySelectorAll(".nav button").forEach((b) =>
     b.addEventListener("click", () => switchTab(b.dataset.tab))
@@ -469,7 +597,10 @@
   document.getElementById("yaml-editor").addEventListener("input", updateYamlLineCount);
   document.getElementById("btn-reload-yaml").addEventListener("click", loadRawYaml);
   document.getElementById("btn-save-yaml").addEventListener("click", saveRawYaml);
+  document.getElementById("btn-refresh-snapshots").addEventListener("click", loadSnapshots);
 
   loadDashboard();
   loadRules();
+  loadMetaPackages();
+  loadSnapshots();
 })();

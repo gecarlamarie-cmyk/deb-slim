@@ -27,14 +27,22 @@ from pydantic import BaseModel, Field
 
 from deb_slim.executor import run_rules
 from deb_slim.logger import load_history
+from deb_slim.meta_detector import (
+    detect_meta_packages,
+    detect_meta_packages_with_versions,
+    get_blocked_apt_rules,
+)
 from deb_slim.os_check import UnsupportedOSError, assert_debian_trixie
+from deb_slim.restore import restore_from_snapshot
 from deb_slim.rules_engine import (
     DEFAULT_PROTECTED_PACKAGES,
     DEFAULT_PROTECTED_PATHS,
     build_rules_list,
     get_cleanable_patterns,
+    get_gnome_minimal_config,
     load_rules_config,
 )
+from deb_slim.snapshot import list_snapshots, get_latest_snapshot
 from deb_slim.version import VERSION, resolve_rules_path, rules_checksum
 from scanner.disk_scanner import get_disk_usage, scan_directory, top_home_directories
 
@@ -83,6 +91,11 @@ class ScanRequest(BaseModel):
 
 class RawRulesRequest(BaseModel):
     content: str = Field(..., min_length=1, max_length=250_000)
+
+
+class RestoreRequest(BaseModel):
+    snapshot: str | None = None  # timestamp du snapshot, None = plus récent
+    dry_run: bool = True
 
 
 def reset_rate_limiter() -> None:
@@ -279,6 +292,8 @@ async def api_dashboard() -> dict[str, Any]:
             "neutral_human",
         )
     }
+    meta_installed = detect_meta_packages()
+    gnome_minimal_cfg = get_gnome_minimal_config(config)
     return {
         "version": VERSION,
         "rules_path": str(resolve_rules_path()),
@@ -292,6 +307,12 @@ async def api_dashboard() -> dict[str, Any]:
             f"selon les règles actuelles, "
             f"{home_totals['protected_human']} protégés et "
             f"{home_totals['neutral_human']} à analyser. Aucun nettoyage n'est lancé ici."
+        ),
+        "meta_packages_detected": meta_installed,
+        "gnome_minimal_enabled": gnome_minimal_cfg["enabled"],
+        "has_gnome_meta": any(
+            m in {"gnome", "gnome-core", "task-gnome-desktop", "task-desktop"}
+            for m in meta_installed
         ),
     }
 
@@ -317,11 +338,15 @@ async def api_rules() -> dict[str, Any]:
     rules_path = resolve_rules_path()
     config = load_rules_config(rules_path)
     rules = build_rules_list(config)
+    gnome_minimal_cfg = get_gnome_minimal_config(config)
+    meta_installed = detect_meta_packages()
     return {
         "rules_path": str(rules_path),
         "rules_sha256": rules_checksum(rules_path),
         "protected_paths": list(config.get("protected_paths") or DEFAULT_PROTECTED_PATHS),
         "protected_packages": list(config.get("protected_packages") or DEFAULT_PROTECTED_PACKAGES),
+        "gnome_minimal": gnome_minimal_cfg,
+        "meta_packages_detected": meta_installed,
         "rules": [rule.to_dict() for rule in rules],
     }
 
@@ -378,3 +403,59 @@ async def api_apply(payload: ApplyRequest) -> dict[str, Any]:
 @app.get("/api/history")
 async def api_history() -> dict[str, Any]:
     return {"entries": load_history(limit=50)}
+
+
+@app.get("/api/meta-packages")
+async def api_meta_packages() -> dict[str, Any]:
+    """Détecte les méta-paquets installés et les règles apt bloquées."""
+    config = load_rules_config()
+    meta_installed = detect_meta_packages()
+    meta_with_versions = detect_meta_packages_with_versions()
+    gnome_minimal_cfg = get_gnome_minimal_config(config)
+
+    # Rules apt bloquées
+    apt_cfg = config.get("apt_packages") or {}
+    apt_targets = [
+        str(e.get("name", "")).strip()
+        for e in (apt_cfg.get("packages") or [])
+        if e.get("name")
+    ]
+    blocked_rules = get_blocked_apt_rules(apt_targets, meta_installed) if meta_installed else {}
+
+    return {
+        "installed": meta_installed,
+        "installed_with_versions": meta_with_versions,
+        "gnome_minimal_enabled": gnome_minimal_cfg["enabled"],
+        "gnome_minimal_config": gnome_minimal_cfg,
+        "blocked_rules": [
+            {"package": pkg, "blocked_by": meta}
+            for pkg, meta in blocked_rules.items()
+        ],
+        "has_gnome_meta": any(
+            m in {"gnome", "gnome-core", "task-gnome-desktop", "task-desktop"}
+            for m in meta_installed
+        ),
+    }
+
+
+@app.get("/api/snapshots")
+async def api_snapshots() -> dict[str, Any]:
+    """Liste tous les snapshots disponibles."""
+    snapshots = list_snapshots()
+    latest = get_latest_snapshot()
+    return {
+        "snapshots": snapshots,
+        "count": len(snapshots),
+        "latest": latest["timestamp"] if latest else None,
+        "snapshot_dir": "/var/backups/deb-slim",
+    }
+
+
+@app.post("/api/restore")
+async def api_restore(payload: RestoreRequest) -> dict[str, Any]:
+    """Restaure le système à partir d'un snapshot."""
+    result = restore_from_snapshot(
+        timestamp=payload.snapshot,
+        dry_run=payload.dry_run,
+    )
+    return result
