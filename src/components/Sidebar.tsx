@@ -93,7 +93,7 @@ export function Sidebar({
           {meta?.rulesPath ?? '/etc/deb-slim/rules.yaml'}
         </div>
         <div className="mt-1 font-mono text-[11px] tabular-nums text-slate-500">
-          v{meta?.version ?? '1.0.0'} · {(meta?.rulesSha256 ?? '').slice(0, 12) || 'chargement'}
+          v{meta?.version ?? '1.1.0'} · {(meta?.rulesSha256 ?? '').slice(0, 12) || 'chargement'}
         </div>
       </div>
     </div>

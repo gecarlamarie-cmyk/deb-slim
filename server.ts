@@ -9,8 +9,25 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, 'deb-slim');
 const RULES_PATH = path.join(REPO_ROOT, 'rules', 'rules.yaml');
-const DEB_PATH = path.join(REPO_ROOT, 'dist', 'deb-slim_1.0.0_amd64.deb');
-const DEB_SHA_PATH = path.join(REPO_ROOT, 'dist', 'deb-slim_1.0.0_amd64.deb.sha256');
+const VERSION_PY_PATH = path.join(REPO_ROOT, 'deb_slim', 'version.py');
+
+function readDebSlimVersion(): string {
+  try {
+    const content = fs.readFileSync(VERSION_PY_PATH, 'utf-8');
+    const match = content.match(/^VERSION\s*=\s*["']([^"']+)["']/m);
+    if (match && match[1]) return match[1];
+  } catch {
+    // Fallback below if version.py is unavailable
+  }
+  return '1.1.0';
+}
+
+const DEB_SLIM_VERSION = readDebSlimVersion();
+const DEB_FILENAME = `deb-slim_${DEB_SLIM_VERSION}_amd64.deb`;
+const DEB_SHA_FILENAME = `${DEB_FILENAME}.sha256`;
+const TAR_FILENAME = `deb-slim-${DEB_SLIM_VERSION}.tar.gz`;
+const DEB_PATH = path.join(REPO_ROOT, 'dist', DEB_FILENAME);
+const DEB_SHA_PATH = path.join(REPO_ROOT, 'dist', DEB_SHA_FILENAME);
 const PORT = Number(process.env.PORT || 3000);
 
 const IGNORED_DIRS = new Set(['build', '__pycache__', '.pytest_cache', '.git']);
@@ -76,18 +93,6 @@ function sha256OfFile(filePath: string): string {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
-function execFileAsync(cmd: string, args: string[], cwd?: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(cmd, args, { cwd, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) {
-        reject(new Error(stderr || err.message));
-        return;
-      }
-      resolve(stdout);
-    });
-  });
-}
-
 async function createServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -101,11 +106,11 @@ async function createServer() {
       : sha256OfFile(DEB_PATH);
 
     res.json({
-      version: '1.0.0',
+      version: DEB_SLIM_VERSION,
       targetOs: 'Debian 13 (trixie)',
       rulesPath: '/etc/deb-slim/rules.yaml',
       rulesSha256: rulesHash,
-      debFilename: 'deb-slim_1.0.0_amd64.deb',
+      debFilename: DEB_FILENAME,
       debAvailable: debExists,
       debSizeBytes: debSize,
       debSha256: debShaRaw,
@@ -201,7 +206,7 @@ async function createServer() {
       res.status(404).json({ error: 'Paquet .deb non généré.' });
       return;
     }
-    res.download(DEB_PATH, 'deb-slim_1.0.0_amd64.deb');
+    res.download(DEB_PATH, DEB_FILENAME);
   });
 
   app.get('/api/repo/download-deb-sha256', (_req, res) => {
@@ -209,12 +214,12 @@ async function createServer() {
       res.status(404).json({ error: 'Fichier SHA256 introuvable.' });
       return;
     }
-    res.download(DEB_SHA_PATH, 'deb-slim_1.0.0_amd64.deb.sha256');
+    res.download(DEB_SHA_PATH, DEB_SHA_FILENAME);
   });
 
   app.get('/api/repo/download-tar', (_req, res) => {
     res.setHeader('Content-Type', 'application/gzip');
-    res.setHeader('Content-Disposition', 'attachment; filename="deb-slim-1.0.0.tar.gz"');
+    res.setHeader('Content-Disposition', `attachment; filename="${TAR_FILENAME}"`);
     const args = [
       '--exclude=deb-slim/build',
       '--exclude=__pycache__',
@@ -240,14 +245,34 @@ async function createServer() {
 
   app.post('/api/repo/run-tests', async (_req, res) => {
     try {
-      const output = await execFileAsync(
-        'python3',
-        ['-m', 'unittest', 'discover', '-s', 'deb-slim/tests', '-v'],
-        __dirname
-      );
+      const output = await new Promise<string>((resolve, reject) => {
+        execFile(
+          'python3',
+          ['-B', '-m', 'unittest', 'discover', '-s', 'deb-slim/tests', '-v'],
+          {
+            cwd: __dirname,
+            maxBuffer: 4 * 1024 * 1024,
+            env: {
+              ...process.env,
+              PYTHONPATH: process.env.PYTHONPATH
+                ? `${REPO_ROOT}${path.delimiter}${process.env.PYTHONPATH}`
+                : REPO_ROOT,
+              PYTHONDONTWRITEBYTECODE: '1',
+            },
+          },
+          (err, stdout, stderr) => {
+            const combined = `${stdout}${stderr}`;
+            if (err) {
+              reject(new Error(combined || err.message));
+              return;
+            }
+            resolve(combined);
+          }
+        );
+      });
       res.json({ ok: true, output });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Erreur pytest';
+      const message = err instanceof Error ? err.message : 'Erreur unittest';
       res.json({ ok: false, output: message });
     }
   });

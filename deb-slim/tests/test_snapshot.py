@@ -176,6 +176,102 @@ class TestSnapshot(unittest.TestCase):
         self.assertEqual(len(snapshots), 1)
         self.assertEqual(snapshots[0]["badge"], "expired")
 
+    def test_create_snapshot_raises_on_dpkg_query_failure(self) -> None:
+        """Échec dpkg-query lève RuntimeError et n'écrit aucun fichier."""
+        import subprocess
+
+        with patch(
+            "subprocess.check_output",
+            side_effect=subprocess.CalledProcessError(1, ["dpkg-query"]),
+        ):
+            with self.assertRaises(RuntimeError):
+                create_snapshot(snapshot_dir=self.snapshot_dir)
+
+        self.assertEqual(list(self.snapshot_dir.iterdir()), [])
+
+    def test_create_snapshot_raises_on_empty_dpkg_query(self) -> None:
+        """Sortie dpkg-query vide lève RuntimeError sans fichier partiel."""
+        with patch("subprocess.check_output", return_value="   \n"):
+            with self.assertRaises(RuntimeError):
+                create_snapshot(snapshot_dir=self.snapshot_dir)
+
+        self.assertEqual(list(self.snapshot_dir.iterdir()), [])
+
+    def test_create_snapshot_raises_on_apt_mark_failure(self) -> None:
+        """Échec apt-mark showmanual lève RuntimeError sans fichier partiel."""
+        import subprocess
+
+        def mock_check_output(cmd, **kwargs):
+            if "dpkg-query" in cmd:
+                return "bash\t5.2-1\tinstall ok installed\n"
+            if "apt-mark" in cmd:
+                raise subprocess.CalledProcessError(2, cmd)
+            return ""
+
+        with patch("subprocess.check_output", side_effect=mock_check_output):
+            with self.assertRaises(RuntimeError):
+                create_snapshot(snapshot_dir=self.snapshot_dir)
+
+        self.assertEqual(list(self.snapshot_dir.iterdir()), [])
+
+    def test_create_snapshot_same_second_collision_gets_suffix(self) -> None:
+        """Deux snapshots dans la même seconde reçoivent des timestamps distincts."""
+        from datetime import datetime, timezone
+
+        fixed_dt = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+
+        def mock_check_output(cmd, **kwargs):
+            if "dpkg-query" in cmd:
+                return "bash\t5.2-1\tinstall ok installed\n"
+            if "apt-mark" in cmd:
+                return "bash\n"
+            return ""
+
+        with (
+            patch("deb_slim.snapshot.datetime") as mock_dt,
+            patch("subprocess.check_output", side_effect=mock_check_output),
+            patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
+        ):
+            mock_dt.now.return_value = fixed_dt
+            mock_dt.strptime.side_effect = datetime.strptime
+            meta1 = create_snapshot(snapshot_dir=self.snapshot_dir)
+            meta2 = create_snapshot(snapshot_dir=self.snapshot_dir)
+
+        self.assertNotEqual(meta1, meta2)
+        self.assertEqual(meta1.name, "meta-2026-12-24_120000.json")
+        self.assertEqual(meta2.name, "meta-2026-12-24_120000_1.json")
+
+    def test_list_and_rotate_ignore_malformed_or_traversal_timestamp(self) -> None:
+        """Un timestamp malformé ou de traversal dans meta-*.json est ignoré."""
+        (self.snapshot_dir / "meta-bad.json").write_text(
+            json.dumps({"timestamp": "../../etc/passwd", "deb_slim_version": "1.1.0"}),
+            encoding="utf-8",
+        )
+        (self.snapshot_dir / "meta-nondict.json").write_text("[]", encoding="utf-8")
+
+        self.assertEqual(list_snapshots(snapshot_dir=self.snapshot_dir), [])
+        self.assertEqual(rotate_snapshots(snapshot_dir=self.snapshot_dir, retention_days=0), [])
+
+    def test_list_snapshots_sets_packages_file_none_when_empty(self) -> None:
+        """Un packages-*.tsv vide ne doit pas être exposé comme packages_file valide."""
+        ts = "2026-12-24_120000"
+        (self.snapshot_dir / f"meta-{ts}.json").write_text(
+            json.dumps({"timestamp": ts, "deb_slim_version": "1.1.0"}),
+            encoding="utf-8",
+        )
+        (self.snapshot_dir / f"packages-{ts}.tsv").write_text("", encoding="utf-8")
+
+        snapshots = list_snapshots(snapshot_dir=self.snapshot_dir)
+        self.assertEqual(len(snapshots), 1)
+        self.assertIsNone(snapshots[0]["packages_file"])
+
+    def test_get_snapshot_dir_returns_existing_path(self) -> None:
+        """get_snapshot_dir() retourne un chemin utilisable."""
+        from deb_slim.snapshot import get_snapshot_dir
+
+        with patch("deb_slim.snapshot.DEFAULT_SNAPSHOT_DIR", self.snapshot_dir):
+            self.assertEqual(get_snapshot_dir(), self.snapshot_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

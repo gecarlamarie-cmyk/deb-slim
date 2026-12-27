@@ -117,7 +117,7 @@ export function DeliverablesView({ meta }: DeliverablesViewProps) {
         <div className="rounded-lg border border-slate-800 bg-[#111827] p-4">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-slate-300">
-              Paquet {meta?.debFilename ?? 'deb-slim_1.0.0_amd64.deb'}
+              Paquet {meta?.debFilename ?? 'deb-slim_1.1.0_amd64.deb'}
             </span>
             <button
               type="button"

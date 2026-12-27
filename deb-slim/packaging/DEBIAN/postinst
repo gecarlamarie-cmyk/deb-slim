@@ -1,34 +1,82 @@
 #!/usr/bin/env bash
 set -e
 
-# Créer le dossier de configuration et copier les règles par défaut si absentes
-if [ ! -d /etc/deb-slim ]; then
-  mkdir -p /etc/deb-slim
-fi
-if [ ! -f /etc/deb-slim/rules.yaml ] && [ -f /usr/share/deb-slim/rules.yaml ]; then
-  cp /usr/share/deb-slim/rules.yaml /etc/deb-slim/rules.yaml
-  chmod 0644 /etc/deb-slim/rules.yaml
+# Créer le groupe et l'utilisateur système dédiés (aucun shell interactif, aucun home)
+if ! getent group deb-slim-ipc >/dev/null 2>&1; then
+  if command -v addgroup >/dev/null 2>&1; then
+    addgroup --system deb-slim-ipc >/dev/null
+  else
+    groupadd --system deb-slim-ipc
+  fi
 fi
 
-# Créer le dossier de snapshots avec les bonnes permissions
+if ! id -u deb-slim-web >/dev/null 2>&1; then
+  if command -v adduser >/dev/null 2>&1; then
+    adduser --system --no-create-home --ingroup deb-slim-ipc --shell /usr/sbin/nologin deb-slim-web >/dev/null
+  else
+    useradd --system --no-create-home --gid deb-slim-ipc --shell /usr/sbin/nologin deb-slim-web
+  fi
+fi
+
+# Créer /etc/deb-slim en lecture seule pour deb-slim-web
+mkdir -p /etc/deb-slim
+if [ ! -f /etc/deb-slim/rules.yaml ] && [ -f /usr/share/deb-slim/rules.yaml ]; then
+  cp /usr/share/deb-slim/rules.yaml /etc/deb-slim/rules.yaml
+fi
+chown root:deb-slim-web /etc/deb-slim 2>/dev/null || true
+chmod 0750 /etc/deb-slim 2>/dev/null || true
+if [ -f /etc/deb-slim/rules.yaml ]; then
+  chown root:deb-slim-web /etc/deb-slim/rules.yaml 2>/dev/null || true
+  chmod 0640 /etc/deb-slim/rules.yaml 2>/dev/null || true
+fi
+
+# Générer un jeton admin local et son empreinte scrypt (préservés à la mise à jour)
+if [ ! -f /etc/deb-slim/auth.token ] || [ ! -f /etc/deb-slim/web-auth.hash ]; then
+  if [ ! -s /etc/deb-slim/auth.token ]; then
+    OLD_UMASK="$(umask)"
+    umask 0077
+    python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > /etc/deb-slim/auth.token
+    umask "$OLD_UMASK"
+  fi
+  chown root:adm /etc/deb-slim/auth.token 2>/dev/null || true
+  chmod 0640 /etc/deb-slim/auth.token 2>/dev/null || true
+
+  OLD_UMASK="$(umask)"
+  umask 0077
+  PYTHONPATH=/usr/lib/deb-slim python3 -m app.auth < /etc/deb-slim/auth.token > /etc/deb-slim/web-auth.hash
+  umask "$OLD_UMASK"
+  chown root:deb-slim-web /etc/deb-slim/web-auth.hash 2>/dev/null || true
+  chmod 0640 /etc/deb-slim/web-auth.hash 2>/dev/null || true
+fi
+
+# Créer les répertoires de snapshots et journaux (inaccessibles à deb-slim-web)
 mkdir -p /var/backups/deb-slim
 chown root:adm /var/backups/deb-slim 2>/dev/null || true
 chmod 0750 /var/backups/deb-slim 2>/dev/null || true
 
-# Créer le fichier de log et restreindre les permissions
-touch /var/log/deb-slim.log
-chmod 640 /var/log/deb-slim.log || true
+touch /var/log/deb-slim.log /var/log/deb-slim-audit.jsonl
+chown root:adm /var/log/deb-slim.log /var/log/deb-slim-audit.jsonl 2>/dev/null || true
+chmod 0640 /var/log/deb-slim.log /var/log/deb-slim-audit.jsonl 2>/dev/null || true
 
-# Activer et démarrer le service systemd (optionnel, tolérant hors systemd)
-if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-  systemctl daemon-reload
-  systemctl enable deb-slim.service 2>/dev/null || true
-  systemctl start deb-slim.service 2>/dev/null || true
+# Créer /run/deb-slim via tmpfiles.d si disponible
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+  systemd-tmpfiles --create /usr/lib/tmpfiles.d/deb-slim.conf 2>/dev/null || true
 fi
 
-echo "deb-slim installé. Interface web : http://localhost:8000"
-echo "Fichier de règles : /etc/deb-slim/rules.yaml (préservé à l'upgrade)"
+# Basculer proprement de l'ancien service monolithique vers socket worker + web non privilégié
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl daemon-reload
+  systemctl disable --now deb-slim.service 2>/dev/null || true
+  systemctl enable deb-slim-worker.socket deb-slim-web.service 2>/dev/null || true
+  systemctl start deb-slim-worker.socket 2>/dev/null || true
+  systemctl restart deb-slim-web.service 2>/dev/null || true
+fi
+
+echo "deb-slim installé (architecture séparée web/worker)."
+echo "Interface web (loopback uniquement) : http://127.0.0.1:8000"
+echo "Jeton d'administration : sudo cat /etc/deb-slim/auth.token"
+echo "Fichier de règles (lecture seule côté web) : /etc/deb-slim/rules.yaml"
 echo "Snapshots : /var/backups/deb-slim/"
-echo "CLI : deb-slim scan | deb-slim status | deb-slim restore"
+echo "Journal d'audit : /var/log/deb-slim-audit.jsonl"
 
 exit 0

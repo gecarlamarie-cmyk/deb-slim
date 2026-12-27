@@ -7,14 +7,14 @@ Merci de votre intérêt pour **deb-slim**.
 ```bash
 git clone https://github.com/gecarlamarie-cmyk/deb-slim.git
 cd deb-slim
-pip install -r deb-slim/requirements.txt
+pip install -r requirements.txt
 make run
 ```
 
 ## Vérifications avant soumission
 
 ```bash
-make test       # Exécute les 33 tests unitaires (pytest ou unittest)
+make test       # Exécute les 104 tests unitaires (pytest ou unittest)
 make lint       # Vérifie le code Python avec ruff et mypy
 make build-deb  # Vérifie la construction du paquet .deb
 ```

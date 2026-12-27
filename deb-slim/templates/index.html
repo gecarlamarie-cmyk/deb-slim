@@ -9,10 +9,29 @@
 <body>
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
+  <!-- Écran de connexion local (session HttpOnly + CSRF en mémoire) -->
+  <div id="auth-overlay" class="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <form id="auth-form" class="auth-card" autocomplete="off">
+      <div class="brand">deb-slim</div>
+      <h2 id="auth-title" style="margin: 8px 0 6px;">Authentification locale requise</h2>
+      <p class="subtitle" style="margin-bottom: 14px;">
+        Saisissez le jeton d'administration local stocké sur la VM
+        (<code class="mono">sudo cat /etc/deb-slim/auth.token</code>).
+      </p>
+      <label for="auth-token-input" class="meta-line">Jeton d'administration</label>
+      <input id="auth-token-input" type="password" class="input" style="width: 100%; margin: 6px 0 12px;" placeholder="Coller le jeton local…" autocomplete="off" required>
+      <div id="auth-error" class="auth-error hidden" role="alert"></div>
+      <button id="btn-auth-submit" type="submit" class="btn-primary" style="width: 100%; justify-content: center;">
+        <span class="btn-label">Se connecter</span>
+        <span class="spinner hidden" aria-hidden="true"></span>
+      </button>
+    </form>
+  </div>
+
   <div class="shell">
     <aside class="sidebar">
       <div class="brand">deb-slim</div>
-      <div class="meta-line">Debian 13 ({{ os_version }}) · v{{ version }}</div>
+      <div class="meta-line">{{ os_version }} · v{{ version }}</div>
       <nav class="nav" id="nav">
         <button data-tab="dashboard" class="active">Dashboard</button>
         <button data-tab="scan">Scan disque</button>
@@ -24,15 +43,23 @@
       </nav>
       <div class="sidebar-footer">
         <div id="sidebar-rules-path">{{ rules_path }}</div>
-        <div id="sidebar-rules-sha" class="mono">sha256: {{ rules_sha256 }}…</div>
+        <div id="sidebar-rules-sha" class="mono">sha256: {{ rules_sha256 }}</div>
       </div>
     </aside>
 
     <main class="main">
       <header class="topbar">
         <div id="breadcrumb" class="breadcrumb">deb-slim / Dashboard</div>
-        <button id="btn-quick-dryrun" class="btn-primary">Simuler (dry-run)</button>
+        <div class="controls">
+          <button id="btn-quick-dryrun" class="btn-primary">Simuler (dry-run)</button>
+          <button id="btn-logout" class="btn-secondary hidden">Déconnexion</button>
+        </div>
       </header>
+
+      <div id="worker-banner" class="worker-banner hidden" role="alert">
+        Service privilégié <strong>deb-slim-worker</strong> indisponible. Vérifiez
+        <code>systemctl status deb-slim-worker.socket</code> puis actualisez la page.
+      </div>
 
       <section id="tab-dashboard" class="panel active">
         <div id="meta-warning-banner" class="dash-warning hidden" role="alert" style="background: #fee2e2; border: 2px solid #dc2626; color: #991b1b; padding: 12px; border-radius: 8px; margin-bottom: 16px;"></div>
@@ -68,7 +95,7 @@
         <div class="row-between">
           <div>
             <h1>Scanner hiérarchique</h1>
-            <p class="subtitle">Moteur Python pur multi-threadé avec fallback automatique vers <code>ncdu -o</code>.</p>
+            <p class="subtitle">Délégué au worker en lecture seule (racines autorisées : <code>/home</code>, <code>/usr</code>, <code>/var</code>, <code>/opt</code>).</p>
           </div>
           <div class="controls">
             <input id="scan-path" type="text" value="/home" class="input" placeholder="/home">
@@ -108,7 +135,7 @@
         <div class="row-between">
           <div>
             <h1>Rapport dry-run</h1>
-            <p class="subtitle">Vérification préalable avant suppression effective, incluant la simulation APT.</p>
+            <p class="subtitle">Vérification préalable obligatoire : un jeton à usage unique est émis par le worker après chaque simulation.</p>
           </div>
           <div class="controls">
             <button id="btn-run-dryrun" class="btn-secondary">
@@ -131,7 +158,7 @@
         <div class="row-between">
           <div>
             <h1>Snapshots de restauration</h1>
-            <p class="subtitle">Snapshots dpkg créés automatiquement avant chaque application. Restaurables en cas de problème.</p>
+            <p class="subtitle">Snapshots dpkg créés automatiquement avant chaque application par le worker privilégié.</p>
           </div>
           <div class="controls">
             <button id="btn-refresh-snapshots" class="btn-secondary">Actualiser</button>
@@ -148,7 +175,7 @@
 
       <section id="tab-history" class="panel">
         <h1>Historique des exécutions</h1>
-        <p class="subtitle">Journal persisté dans <code>/var/log/deb-slim.log</code> (rotation 5 Mo × 3) et <code>deb-slim-history.jsonl</code>.</p>
+        <p class="subtitle">Journal persisté par le worker privilégié (<code>/var/log/deb-slim.log</code> et <code>deb-slim-history.jsonl</code>).</p>
         <table class="data-table">
           <thead>
             <tr><th>Horodatage</th><th>Mode</th><th class="right">Sélection</th><th class="right">Traités</th><th class="right">Ignorés</th><th class="right">Volume</th></tr>
@@ -160,25 +187,22 @@
       <section id="tab-config" class="panel">
         <div class="row-between">
           <div>
-            <h1>Configuration (rules.yaml)</h1>
-            <p class="subtitle">Édition directe du fichier actif avec validation YAML et contrôle des sections protégées avant sauvegarde.</p>
+            <h1>Configuration (rules.yaml — lecture seule)</h1>
+            <p class="subtitle">L'édition depuis l'interface web est désactivée par sécurité. Modifiez le fichier via <code>sudo</code> sur la VM.</p>
           </div>
           <div class="controls">
+            <span class="protection-badge protection-protected">Lecture seule</span>
             <button id="btn-reload-yaml" class="btn-secondary">Recharger</button>
-            <button id="btn-save-yaml" class="btn-primary">
-              <span class="btn-label">Valider et enregistrer</span>
-              <span class="spinner hidden" aria-hidden="true"></span>
-            </button>
           </div>
         </div>
         <div class="config-meta">
           <span id="yaml-path" class="mono meta-line">{{ rules_path }}</span>
-          <span id="yaml-sha" class="mono meta-line">sha256: {{ rules_sha256 }}…</span>
+          <span id="yaml-sha" class="mono meta-line">sha256: {{ rules_sha256 }}</span>
           <span id="yaml-lines" class="mono meta-line">0 ligne</span>
         </div>
-        <textarea id="yaml-editor" class="yaml-editor" spellcheck="false" aria-label="Éditeur rules.yaml"></textarea>
+        <textarea id="yaml-editor" class="yaml-editor" spellcheck="false" readonly aria-label="Inspection lecture seule de rules.yaml"></textarea>
         <p class="meta-line" style="margin-top: 8px;">
-          Sécurité : les sections <code>protected_paths</code> et <code>protected_packages</code> doivent obligatoirement rester non vides.
+          Sécurité : les protections système et GNOME sont fusionnées de manière immuable par <code>deb-slim-worker</code> à chaque opération.
         </p>
       </section>
     </main>
@@ -189,7 +213,7 @@
     <div class="modal-card">
       <h2 id="apply-modal-title" style="margin-top: 0;">Confirmer l'exécution réelle</h2>
       <p class="subtitle" style="margin-bottom: 12px;">
-        Vérifiez les règles ci-dessous. Les chemins protégés et les paquets GNOME restent strictement bloqués.
+        Vérifiez les règles ci-dessous. Le jeton de simulation sera consommé de façon unique et un snapshot préalable sera créé.
       </p>
       <div id="apply-modal-list" class="modal-summary"></div>
       <label class="modal-check">
@@ -199,6 +223,26 @@
       <div class="modal-actions">
         <button id="btn-modal-cancel" class="btn-secondary">Annuler</button>
         <button id="btn-modal-confirm" class="btn-danger" disabled>APPLIQUER</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modale de confirmation en 2 étapes pour RESTAURER un snapshot -->
+  <div id="restore-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="restore-modal-title">
+    <div class="modal-card">
+      <h2 id="restore-modal-title" style="margin-top: 0;">Confirmer la restauration</h2>
+      <p id="restore-modal-reason" class="subtitle" style="margin-bottom: 12px;"></p>
+      <div id="restore-modal-list" class="modal-summary"></div>
+      <p class="meta-line" style="margin-bottom: 12px;">
+        Limites : les marques <code>apt-mark manual/auto</code> et les versions exactes ne sont pas réappliquées automatiquement.
+      </p>
+      <label class="modal-check">
+        <input type="checkbox" id="restore-confirm-check">
+        <span>Je confirme la réinstallation de ces paquets</span>
+      </label>
+      <div class="modal-actions">
+        <button id="btn-restore-cancel" class="btn-secondary">Annuler</button>
+        <button id="btn-restore-confirm" class="btn-danger" disabled>RESTAURER</button>
       </div>
     </div>
   </div>

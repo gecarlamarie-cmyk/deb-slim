@@ -26,6 +26,18 @@ from deb_slim.rules_engine import (
 from deb_slim.snapshot import create_snapshot, rotate_snapshots
 from scanner.disk_scanner import format_bytes
 
+APT_DPKG_OPTS: tuple[str, ...] = (
+    "-o",
+    "Dpkg::Options::=--force-confdef",
+    "-o",
+    "Dpkg::Options::=--force-confold",
+)
+
+
+def _apt_env() -> dict[str, str]:
+    """Environnement non interactif standardisé pour les appels APT réels."""
+    return {**os.environ, "DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"}
+
 
 def _measure_path_bytes(path: Path) -> int:
     if not path.exists() and not path.is_symlink():
@@ -64,6 +76,7 @@ def run_rules(
     protected_paths: list[str] | tuple[str, ...] = DEFAULT_PROTECTED_PATHS,
     protected_packages: list[str] | tuple[str, ...] = DEFAULT_PROTECTED_PACKAGES,
     create_snapshot_before_apply: bool = True,
+    write_history: bool = True,
 ) -> dict[str, Any]:
     """Exécute un rapport dry-run ou une application réelle sur les règles cochées.
 
@@ -83,7 +96,7 @@ def run_rules(
         except Exception as exc:
             logger.warning("Erreur rotation snapshots : %s", exc)
 
-    # Création du snapshot AVANT toute application réelle
+    # Création du snapshot AVANT toute application réelle — échec bloquant
     snapshot_path: str | None = None
     if not dry_run and create_snapshot_before_apply and selected_ids:
         try:
@@ -92,14 +105,47 @@ def run_rules(
             snapshot_path = str(meta_path)
             logger.info("Snapshot créé : %s", snapshot_path)
         except Exception as exc:
-            logger.error("Échec création snapshot : %s", exc)
-            # Ne pas bloquer l'application si le snapshot échoue, mais logger
+            error_msg = f"Échec création snapshot préalable (application annulée) : {exc}"
+            logger.error(error_msg)
+            report = {
+                "mode": mode,
+                "status": "ERROR",
+                "dry_run": dry_run,
+                "selected_count": len(selected_ids),
+                "removed_count": 0,
+                "skipped_count": 0,
+                "kept_count": len(rules),
+                "error_count": 1,
+                "error": error_msg,
+                "reclaimed_bytes": 0,
+                "reclaimed_human": "0 B",
+                "snapshot_path": None,
+                "items": [],
+            }
+            if write_history:
+                record_run(
+                    {
+                        "mode": mode,
+                        "status": "ERROR",
+                        "selected_count": len(selected_ids),
+                        "removed_count": 0,
+                        "skipped_count": 0,
+                        "error_count": 1,
+                        "reclaimed_bytes": 0,
+                        "reclaimed_human": "0 B",
+                        "selected_ids": sorted(selected_ids),
+                        "snapshot_path": None,
+                        "error": error_msg,
+                    }
+                )
+            return report
 
     items: list[dict[str, Any]] = []
     total_bytes = 0
     removed_count = 0
     skipped_count = 0
     kept_count = 0
+    error_count = 0
 
     for rule in rules:
         if rule.id not in selected_ids:
@@ -155,30 +201,54 @@ def run_rules(
 
             rule_bytes = 0
             blocked_inside: list[str] = []
+            applied_matches = 0
+            errors_inside: list[str] = []
             for raw_match in matches:
                 p = Path(raw_match)
                 is_prot, prot_reason = is_path_protected(str(p), protected_paths)
                 if is_prot:
                     blocked_inside.append(f"{p} ({prot_reason})")
                     continue
-                if dry_run:
-                    rule_bytes += _measure_path_bytes(p)
-                else:
-                    rule_bytes += _remove_path(p, protected_paths)
+                try:
+                    if dry_run:
+                        rule_bytes += _measure_path_bytes(p)
+                    else:
+                        rule_bytes += _remove_path(p, protected_paths)
+                    applied_matches += 1
+                except (OSError, PermissionError) as exc:
+                    errors_inside.append(f"{p}: {exc}")
+                    logger.error("Erreur suppression %s : %s", p, exc)
 
             total_bytes += rule_bytes
-            removed_count += 1
-            logger.info("%s %s : %s (%s)", mode, rule.id, rule.target, format_bytes(rule_bytes))
+            if errors_inside:
+                error_count += 1
+                decision = "ERREUR"
+                status = f"{applied_matches} traité(s) · {len(errors_inside)} erreur(s)"
+                detail = "; ".join(errors_inside)
+            elif applied_matches == 0 and blocked_inside:
+                skipped_count += 1
+                decision = "BLOQUÉ"
+                status = f"SKIPPED ({len(blocked_inside)} protégé(s))"
+                detail = "; ".join(blocked_inside)
+            else:
+                removed_count += 1
+                decision = "SUPPRIMÉ" if not dry_run else "À SUPPRIMER"
+                status = f"{applied_matches} élément(s)" + (
+                    f" · {len(blocked_inside)} protégé(s)" if blocked_inside else ""
+                )
+                detail = rule.description
+                logger.info("%s %s : %s (%s)", mode, rule.id, rule.target, format_bytes(rule_bytes))
+
             items.append(
                 {
                     "id": rule.id,
                     "category": rule.category,
                     "target": rule.target,
-                    "decision": "SUPPRIMÉ" if not dry_run else "À SUPPRIMER",
-                    "status": f"{len(matches)} élément(s)" + (f" · {len(blocked_inside)} protégé(s)" if blocked_inside else ""),
+                    "decision": decision,
+                    "status": status,
                     "bytes": rule_bytes,
                     "size_human": format_bytes(rule_bytes),
-                    "detail": rule.description,
+                    "detail": detail,
                 }
             )
             continue
@@ -224,15 +294,46 @@ def run_rules(
 
             if not dry_run:
                 # Suppression réelle des méta-paquets
-                proc = subprocess.run(
-                    ["apt-get", "remove", "-y", *meta_packages],
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    check=False,
-                )
+                try:
+                    proc = subprocess.run(
+                        ["apt-get", "remove", "-y", *APT_DPKG_OPTS, *meta_packages],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                        check=False,
+                        env=_apt_env(),
+                    )
+                except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
+                    error_count += 1
+                    logger.error("Échec exécution suppression méta-paquets : %s", exc)
+                    items.append({
+                        "id": rule.id,
+                        "category": rule.category,
+                        "target": rule.target,
+                        "decision": "ERREUR",
+                        "status": "Échec exécution apt-get remove",
+                        "bytes": 0,
+                        "size_human": "0 B",
+                        "detail": str(exc),
+                        "simulation": sim.get("raw_output", ""),
+                    })
+                    continue
                 if proc.returncode != 0:
-                    logger.error("Échec suppression méta-paquets : %s", proc.stderr)
+                    error_count += 1
+                    err_detail = proc.stderr.strip() or proc.stdout.strip() or f"code {proc.returncode}"
+                    logger.error("Échec suppression méta-paquets (code %d) : %s", proc.returncode, err_detail)
+                    items.append({
+                        "id": rule.id,
+                        "category": rule.category,
+                        "target": rule.target,
+                        "decision": "ERREUR",
+                        "status": f"Échec apt-get remove (code {proc.returncode})",
+                        "bytes": 0,
+                        "size_human": "0 B",
+                        "detail": err_detail,
+                        "simulation": sim.get("raw_output", ""),
+                    })
+                    continue
 
             removed_count += 1
             reboot_note = " ⚠️ REDÉMARRAGE REQUIS" if rule.extra.get("requires_reboot") else ""
@@ -287,22 +388,103 @@ def run_rules(
                 continue
 
             if not dry_run:
-                subprocess.run(
-                    ["apt-get", "remove", "-y", rule.target],
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
-                    check=False,
-                )
-                replace_with = rule.extra.get("replace_with")
-                if replace_with:
-                    subprocess.run(
-                        ["apt-get", "install", "-y", str(replace_with)],
+                try:
+                    proc = subprocess.run(
+                        ["apt-get", "remove", "-y", *APT_DPKG_OPTS, rule.target],
                         capture_output=True,
                         text=True,
                         timeout=180,
                         check=False,
+                        env=_apt_env(),
                     )
+                except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
+                    error_count += 1
+                    logger.error("Échec exécution apt-get remove %s : %s", rule.target, exc)
+                    items.append(
+                        {
+                            "id": rule.id,
+                            "category": rule.category,
+                            "target": rule.target,
+                            "decision": "ERREUR",
+                            "status": "Échec exécution apt-get remove",
+                            "bytes": 0,
+                            "size_human": "0 B",
+                            "detail": str(exc),
+                            "simulation": sim.get("raw_output", ""),
+                        }
+                    )
+                    continue
+                if proc.returncode != 0:
+                    error_count += 1
+                    err_detail = proc.stderr.strip() or proc.stdout.strip() or f"code {proc.returncode}"
+                    logger.error("Échec apt-get remove %s (code %d) : %s", rule.target, proc.returncode, err_detail)
+                    items.append(
+                        {
+                            "id": rule.id,
+                            "category": rule.category,
+                            "target": rule.target,
+                            "decision": "ERREUR",
+                            "status": f"Échec apt-get remove (code {proc.returncode})",
+                            "bytes": 0,
+                            "size_human": "0 B",
+                            "detail": err_detail,
+                            "simulation": sim.get("raw_output", ""),
+                        }
+                    )
+                    continue
+
+                replace_with = rule.extra.get("replace_with")
+                if replace_with:
+                    try:
+                        proc_inst = subprocess.run(
+                            ["apt-get", "install", "-y", *APT_DPKG_OPTS, str(replace_with)],
+                            capture_output=True,
+                            text=True,
+                            timeout=180,
+                            check=False,
+                            env=_apt_env(),
+                        )
+                    except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
+                        error_count += 1
+                        logger.error("Échec remplacement %s -> %s : %s", rule.target, replace_with, exc)
+                        items.append(
+                            {
+                                "id": rule.id,
+                                "category": rule.category,
+                                "target": rule.target,
+                                "decision": "ERREUR",
+                                "status": f"Supprimé mais échec installation {replace_with}",
+                                "bytes": 0,
+                                "size_human": rule.reclaim_estimate,
+                                "detail": str(exc),
+                                "simulation": sim.get("raw_output", ""),
+                            }
+                        )
+                        continue
+                    if proc_inst.returncode != 0:
+                        error_count += 1
+                        err_detail = proc_inst.stderr.strip() or proc_inst.stdout.strip() or f"code {proc_inst.returncode}"
+                        logger.error(
+                            "Échec installation remplacement %s (code %d) : %s",
+                            replace_with,
+                            proc_inst.returncode,
+                            err_detail,
+                        )
+                        items.append(
+                            {
+                                "id": rule.id,
+                                "category": rule.category,
+                                "target": rule.target,
+                                "decision": "ERREUR",
+                                "status": f"Supprimé mais échec installation {replace_with} (code {proc_inst.returncode})",
+                                "bytes": 0,
+                                "size_human": rule.reclaim_estimate,
+                                "detail": err_detail,
+                                "simulation": sim.get("raw_output", ""),
+                            }
+                        )
+                        continue
+
             removed_count += 1
             logger.info("%s apt %s : %s", mode, rule.target, sim["status"])
             items.append(
@@ -344,13 +526,48 @@ def run_rules(
                 )
                 continue
             if not dry_run:
-                subprocess.run(
-                    ["apt-get", "purge", "-y", *removable],
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    check=False,
-                )
+                try:
+                    proc = subprocess.run(
+                        ["apt-get", "purge", "-y", *APT_DPKG_OPTS, *removable],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                        check=False,
+                        env=_apt_env(),
+                    )
+                except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
+                    error_count += 1
+                    logger.error("Échec exécution purge noyaux : %s", exc)
+                    items.append(
+                        {
+                            "id": rule.id,
+                            "category": rule.category,
+                            "target": ", ".join(removable),
+                            "decision": "ERREUR",
+                            "status": "Échec exécution apt-get purge",
+                            "bytes": 0,
+                            "size_human": "0 B",
+                            "detail": str(exc),
+                        }
+                    )
+                    continue
+                if proc.returncode != 0:
+                    error_count += 1
+                    err_detail = proc.stderr.strip() or proc.stdout.strip() or f"code {proc.returncode}"
+                    logger.error("Échec purge noyaux (code %d) : %s", proc.returncode, err_detail)
+                    items.append(
+                        {
+                            "id": rule.id,
+                            "category": rule.category,
+                            "target": ", ".join(removable),
+                            "decision": "ERREUR",
+                            "status": f"Échec apt-get purge (code {proc.returncode})",
+                            "bytes": 0,
+                            "size_human": "0 B",
+                            "detail": err_detail,
+                        }
+                    )
+                    continue
             removed_count += 1
             items.append(
                 {
@@ -369,15 +586,28 @@ def run_rules(
         if rule.action == "desktop":
             if rule.id == "desktop-github-copilot":
                 res = ensure_github_copilot_desktop(rule.extra, dry_run=dry_run)
-            else:
+            elif rule.id == "desktop-vibe-fix":
                 res = fix_vibe_desktop_files(rule.extra, dry_run=dry_run)
+            else:
+                res = {
+                    "id": rule.id,
+                    "status": "ERREUR",
+                    "detail": f"Règle desktop inconnue : {rule.id}",
+                }
+            status_val = str(res.get("status", "ERREUR"))
+            if status_val in ("ERREUR", "CONFLIT"):
+                error_count += 1
+            elif status_val.startswith("APPLIQUÉ") or status_val == "SIMULÉ":
+                removed_count += 1
+            else:
+                skipped_count += 1
             items.append(
                 {
                     "id": rule.id,
                     "category": rule.category,
                     "target": rule.target,
-                    "decision": res["status"],
-                    "status": res["status"],
+                    "decision": status_val,
+                    "status": status_val,
                     "bytes": 0,
                     "size_human": "0 B",
                     "detail": res["detail"],
@@ -389,13 +619,90 @@ def run_rules(
             if not dry_run:
                 cmd_parts = _safe_system_command(rule.target)
                 if cmd_parts is not None:
-                    subprocess.run(cmd_parts, capture_output=True, text=True, timeout=180, check=False)
+                    try:
+                        proc = subprocess.run(
+                            cmd_parts,
+                            capture_output=True,
+                            text=True,
+                            timeout=180,
+                            check=False,
+                            env=_apt_env(),
+                        )
+                    except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
+                        error_count += 1
+                        logger.error("Échec commande système %s : %s", rule.target, exc)
+                        items.append(
+                            {
+                                "id": rule.id,
+                                "category": rule.category,
+                                "target": rule.target,
+                                "decision": "ERREUR",
+                                "status": "Échec exécution commande",
+                                "bytes": 0,
+                                "size_human": "0 B",
+                                "detail": str(exc),
+                            }
+                        )
+                        continue
+                    if proc.returncode != 0:
+                        error_count += 1
+                        err_detail = proc.stderr.strip() or proc.stdout.strip() or f"code {proc.returncode}"
+                        logger.error("Échec commande %s (code %d) : %s", rule.target, proc.returncode, err_detail)
+                        items.append(
+                            {
+                                "id": rule.id,
+                                "category": rule.category,
+                                "target": rule.target,
+                                "decision": "ERREUR",
+                                "status": f"Échec commande (code {proc.returncode})",
+                                "bytes": 0,
+                                "size_human": "0 B",
+                                "detail": err_detail,
+                            }
+                        )
+                        continue
                 elif rule.target.strip() == "rm -rf /var/lib/apt/lists/*":
+                    list_errors: list[str] = []
                     for item in Path("/var/lib/apt/lists").glob("*"):
-                        if item.is_dir():
-                            shutil.rmtree(item)
-                        else:
-                            item.unlink(missing_ok=True)
+                        try:
+                            if item.is_dir() and not item.is_symlink():
+                                shutil.rmtree(item)
+                            else:
+                                item.unlink(missing_ok=True)
+                        except OSError as exc:
+                            list_errors.append(f"{item}: {exc}")
+                    if list_errors:
+                        error_count += 1
+                        logger.error("Échec nettoyage /var/lib/apt/lists : %s", "; ".join(list_errors))
+                        items.append(
+                            {
+                                "id": rule.id,
+                                "category": rule.category,
+                                "target": rule.target,
+                                "decision": "ERREUR",
+                                "status": f"{len(list_errors)} erreur(s) de suppression",
+                                "bytes": 0,
+                                "size_human": "0 B",
+                                "detail": "; ".join(list_errors),
+                            }
+                        )
+                        continue
+                else:
+                    error_count += 1
+                    logger.warning("Commande système non autorisée / inconnue : %s", rule.target)
+                    items.append(
+                        {
+                            "id": rule.id,
+                            "category": rule.category,
+                            "target": rule.target,
+                            "decision": "BLOQUÉ",
+                            "status": "Commande hors liste blanche",
+                            "bytes": 0,
+                            "size_human": "0 B",
+                            "detail": "Commande refusée car absente de la liste blanche.",
+                        }
+                    )
+                    continue
             removed_count += 1
             items.append(
                 {
@@ -410,34 +717,42 @@ def run_rules(
                 }
             )
 
+    overall_status = "PARTIAL_ERROR" if error_count and removed_count else ("ERROR" if error_count else "OK")
     report = {
         "mode": mode,
+        "status": overall_status,
         "dry_run": dry_run,
         "selected_count": len(selected_ids),
         "removed_count": removed_count,
         "skipped_count": skipped_count,
         "kept_count": kept_count,
+        "error_count": error_count,
         "reclaimed_bytes": total_bytes,
         "reclaimed_human": format_bytes(total_bytes),
         "snapshot_path": snapshot_path,
         "items": items,
     }
-    record_run(
-        {
-            "mode": mode,
-            "selected_count": len(selected_ids),
-            "removed_count": removed_count,
-            "skipped_count": skipped_count,
-            "reclaimed_bytes": total_bytes,
-            "reclaimed_human": format_bytes(total_bytes),
-            "selected_ids": sorted(selected_ids),
-        }
-    )
+    if write_history:
+        record_run(
+            {
+                "mode": mode,
+                "status": overall_status,
+                "selected_count": len(selected_ids),
+                "removed_count": removed_count,
+                "skipped_count": skipped_count,
+                "error_count": error_count,
+                "reclaimed_bytes": total_bytes,
+                "reclaimed_human": format_bytes(total_bytes),
+                "selected_ids": sorted(selected_ids),
+                "snapshot_path": snapshot_path,
+            }
+        )
     logger.info(
-        "Fin %s — %d traité(s), %d ignoré(s), %s",
+        "Fin %s — %d traité(s), %d ignoré(s), %d erreur(s), %s",
         mode,
         removed_count,
         skipped_count,
+        error_count,
         format_bytes(total_bytes),
     )
     return report

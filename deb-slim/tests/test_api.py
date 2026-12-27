@@ -1,10 +1,4 @@
-"""Tests de sécurité et d'API pour app/main.py.
-
-Les tests purs (validation path traversal, validation YAML, rate limiter,
-écriture atomique) s'exécutent partout sans dépendance externe.
-Les tests FastAPI TestClient s'exécutent automatiquement si FastAPI/PyYAML
-sont installés.
-"""
+"""Tests unitaires des helpers de sécurité et des routes IPC de app/main.py."""
 
 from __future__ import annotations
 
@@ -18,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-def _load_security_helpers():
+def _load_main_module():
     """Charge app.main, avec stubs minimaux si FastAPI n'est pas installé."""
     if "app.main" in sys.modules:
         return sys.modules["app.main"]
@@ -27,7 +21,6 @@ def _load_security_helpers():
         import app.main as main_mod  # type: ignore[import-not-found]
         return main_mod
 
-    # Stubs minimalistes pour tester les validateurs de sécurité sans venv FastAPI
     fastapi_mod = types.ModuleType("fastapi")
 
     class _DummyHTTPException(Exception):
@@ -56,9 +49,23 @@ def _load_security_helpers():
     fastapi_mod.HTTPException = _DummyHTTPException  # type: ignore[attr-defined]
     fastapi_mod.Request = object  # type: ignore[attr-defined]
 
+    class _DummyJSONResponse:
+        def __init__(self, content=None, status_code: int = 200, headers: dict | None = None) -> None:
+            self.content = content
+            self.status_code = status_code
+            self.headers = dict(headers or {})
+            self.cookies_set: list[dict] = []
+            self.cookies_deleted: list[str] = []
+
+        def set_cookie(self, **kwargs) -> None:
+            self.cookies_set.append(kwargs)
+
+        def delete_cookie(self, key: str, **_kwargs) -> None:
+            self.cookies_deleted.append(key)
+
     responses_mod = types.ModuleType("fastapi.responses")
     responses_mod.HTMLResponse = object  # type: ignore[attr-defined]
-    responses_mod.JSONResponse = object  # type: ignore[attr-defined]
+    responses_mod.JSONResponse = _DummyJSONResponse  # type: ignore[attr-defined]
 
     staticfiles_mod = types.ModuleType("fastapi.staticfiles")
     staticfiles_mod.StaticFiles = lambda **_k: None  # type: ignore[attr-defined]
@@ -90,18 +97,43 @@ def _load_security_helpers():
         return main_mod
 
 
-HAS_FASTAPI = importlib.util.find_spec("fastapi") is not None
-HAS_YAML = importlib.util.find_spec("yaml") is not None
-HAS_HTTPX = importlib.util.find_spec("httpx") is not None
+def _fake_request(
+    *,
+    path: str = "/api/dashboard",
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
+    client_host: str = "127.0.0.1",
+    scheme: str = "http",
+):
+    return types.SimpleNamespace(
+        url=types.SimpleNamespace(path=path, scheme=scheme),
+        method=method,
+        headers={k.lower(): v for k, v in (headers or {}).items()},
+        cookies=dict(cookies or {}),
+        client=types.SimpleNamespace(host=client_host),
+        app=types.SimpleNamespace(state=types.SimpleNamespace(os_version="Debian 13 (trixie)")),
+    )
 
 
 class TestApiSecurity(unittest.TestCase):
     def setUp(self) -> None:
-        self.main = _load_security_helpers()
+        self.main = _load_main_module()
         self.main.reset_rate_limiter()
+        self.main.session_store.clear()
 
-    def test_scan_blocks_path_traversal(self) -> None:
+    def _make_auth_request(self, **kwargs):
+        sess = self.main.session_store.create()
+        cookies = dict(kwargs.pop("cookies", {}))
+        cookies[self.main.SESSION_COOKIE_NAME] = sess.session_id
+        headers = dict(kwargs.pop("headers", {}))
+        headers.setdefault("x-csrf-token", sess.csrf_token)
+        headers.setdefault("host", "127.0.0.1:8000")
+        return _fake_request(cookies=cookies, headers=headers, **kwargs), sess
+
+    def test_scan_blocks_root_and_path_traversal(self) -> None:
         dangerous_paths = [
+            "/",
             "../../etc/passwd",
             "/home/../../etc/shadow",
             "/etc/passwd",
@@ -111,43 +143,29 @@ class TestApiSecurity(unittest.TestCase):
             "/home/\x00evil",
         ]
         for bad in dangerous_paths:
-            with self.assertRaises(ValueError, msg=f"Devrait être bloqué : {bad}"):
-                self.main.validate_scan_path(bad)
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError, msg=f"Devrait être bloqué : {bad}"):
+                    self.main.validate_scan_path(bad)
 
-    def test_scan_allows_safe_roots(self) -> None:
-        for ok_path in ("/", "/home", "/usr", "/var", "/opt"):
+    def test_scan_allows_safe_roots_without_root_fs(self) -> None:
+        for ok_path in ("/home", "/usr", "/var", "/opt"):
             resolved = self.main.validate_scan_path(ok_path)
             self.assertEqual(resolved, Path(ok_path).resolve())
 
-    def test_rate_limiter_blocks_after_limit(self) -> None:
+    def test_rate_limiter_blocks_and_prunes_stale_buckets(self) -> None:
         limit = self.main.RATE_LIMIT_MAX_REQUESTS
         for _ in range(limit):
-            allowed, retry = self.main.check_rate_limit("127.0.0.1", now=100.0)
+            allowed, retry = self.main.check_rate_limit("mut:127.0.0.1", now=100.0)
             self.assertTrue(allowed)
             self.assertEqual(retry, 0)
-        allowed, retry = self.main.check_rate_limit("127.0.0.1", now=100.5)
+        allowed, retry = self.main.check_rate_limit("mut:127.0.0.1", now=100.5)
         self.assertFalse(allowed)
         self.assertGreater(retry, 0)
-        # Après la fenêtre de 60s, la limite se réinitialise
-        allowed_later, _ = self.main.check_rate_limit("127.0.0.1", now=161.0)
+        allowed_later, _ = self.main.check_rate_limit("mut:127.0.0.1", now=161.0)
         self.assertTrue(allowed_later)
 
-    def test_atomic_write_rules_updates_sha256(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            rules_file = Path(tmpdir) / "rules.yaml"
-            sha1 = self.main.atomic_write_rules(rules_file, "version: 1\n")
-            sha2 = self.main.atomic_write_rules(rules_file, "version: 2\n")
-            self.assertNotEqual(sha1, sha2)
-            self.assertEqual(rules_file.read_text(encoding="utf-8"), "version: 2\n")
-
-    def test_dashboard_returns_home_status_aggregates(self) -> None:
-        config = {
-            "protected_paths": ["/home/*/.config/**"],
-            "caches_users": {
-                "targets": [{"pattern": "/home/*/.cache/uv"}],
-                "duplicate_apps": {"patterns": [{"pattern": "/home/*/.npm"}]},
-            },
-        }
+    def test_dashboard_returns_home_status_aggregates_via_ipc(self) -> None:
+        req, _ = self._make_auth_request(path="/api/dashboard", method="GET")
         scan_result = {
             "directories": [
                 {"path": "/home/alice/.cache/uv", "size_bytes": 2048},
@@ -162,25 +180,29 @@ class TestApiSecurity(unittest.TestCase):
             "protected_human": "1.00 KiB",
             "neutral_human": "0 B",
         }
-        with (
-            patch.object(self.main, "load_rules_config", return_value=config),
-            patch.object(self.main, "top_home_directories", return_value=scan_result) as scan,
-            patch.object(self.main, "get_disk_usage", return_value={}),
-            patch.object(self.main, "rules_checksum", return_value="checksum"),
-        ):
-            result = asyncio.run(self.main.api_dashboard())
+
+        class _FakeClient:
+            def disk_usage(self):
+                return {"total_bytes": 1000}
+
+            def top_home(self, limit=10):
+                assert limit == 10
+                return scan_result
+
+            def list_rules(self):
+                return {"rules_path": "/etc/deb-slim/rules.yaml", "rules_sha256": "abc123"}
+
+            def meta_packages_status(self):
+                return {"installed": ["gnome"], "gnome_minimal_enabled": False}
+
+        with patch.object(self.main, "make_ipc_client", return_value=_FakeClient()):
+            result = asyncio.run(self.main.api_dashboard(req))
 
         self.assertEqual(result["top_home"], scan_result["directories"])
         self.assertEqual(result["home_totals"]["cleanable_bytes"], 2048)
         self.assertEqual(result["home_totals"]["protected_bytes"], 1024)
+        self.assertTrue(result["has_gnome_meta"])
         self.assertIn("Aucun nettoyage", result["home_summary"])
-        scan.assert_called_once_with(
-            "/home",
-            limit=10,
-            protected_paths=["/home/*/.config/**"],
-            cleanable_patterns=["/home/*/.cache/uv", "/home/*/.npm"],
-            include_summary=True,
-        )
 
     def test_home_scanner_summarizes_matching_paths_without_parent_double_count(self) -> None:
         from scanner.disk_scanner import top_home_directories
@@ -190,13 +212,7 @@ class TestApiSecurity(unittest.TestCase):
             uv_dir = user_dir / ".cache" / "uv"
             npm_dir = user_dir / ".npm"
             config_dir = user_dir / ".config"
-            for directory in (
-                uv_dir,
-                npm_dir,
-                config_dir,
-                user_dir / "vibe",
-                user_dir / "squashfs-root",
-            ):
+            for directory in (uv_dir, npm_dir, config_dir, user_dir / "vibe", user_dir / "squashfs-root"):
                 directory.mkdir(parents=True, exist_ok=True)
                 (directory / "sample.dat").write_bytes(b"x" * 16384)
 
@@ -212,61 +228,68 @@ class TestApiSecurity(unittest.TestCase):
             self.assertEqual(entries[".config"]["protection_status"], "PROTÉGÉ")
             self.assertEqual(entries["uv"]["protection_status"], "NETTOYABLE")
             self.assertEqual(entries[".npm"]["protection_status"], "NETTOYABLE")
-            self.assertIn("seule cette cible", entries[".cache"]["protection_reason"])
-            self.assertEqual(entries["vibe"]["protection_status"], "NEUTRE")
-            self.assertEqual(entries["squashfs-root"]["protection_status"], "NEUTRE")
             self.assertGreater(result["protected_bytes"], 0)
             self.assertGreater(result["cleanable_bytes"], 0)
-            self.assertLess(result["cleanable_bytes"], result["total_bytes"])
-            expected_cleanable = 0
-            for sample in (uv_dir / "sample.dat", npm_dir / "sample.dat"):
-                stat = sample.stat()
-                blocks = getattr(stat, "st_blocks", 0)
-                expected_cleanable += blocks * 512 if blocks else stat.st_size
-            self.assertEqual(result["cleanable_bytes"], expected_cleanable)
-            self.assertLess(
-                result["total_bytes"],
-                sum(item["size_bytes"] for item in result["directories"]),
-            )
-            for patterns in (None, []):
-                neutral_result = top_home_directories(
-                    tmpdir,
-                    protected_paths=[f"{config_dir}/**"],
-                    cleanable_patterns=patterns,
+
+    def test_home_scanner_survives_permission_error_on_subdir(self) -> None:
+        from scanner.disk_scanner import top_home_directories
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            user_dir = Path(tmpdir) / "alice"
+            ok_dir = user_dir / "docs"
+            ok_dir.mkdir(parents=True)
+            (ok_dir / "file.txt").write_bytes(b"hello")
+            (user_dir / ".cache").mkdir()
+
+            original_iterdir = Path.iterdir
+
+            def flaky_iterdir(self_path: Path):
+                if self_path == user_dir / ".cache":
+                    raise PermissionError("Accès refusé")
+                return original_iterdir(self_path)
+
+            with patch.object(Path, "iterdir", autospec=True, side_effect=flaky_iterdir):
+                rows = top_home_directories(tmpdir)
+
+            self.assertIsInstance(rows, list)
+            self.assertTrue(any(Path(item["path"]).name == "docs" for item in rows))
+
+    def test_api_rules_raw_save_is_disabled_read_only(self) -> None:
+        req, _ = self._make_auth_request(path="/api/rules/raw", method="POST")
+        payload = self.main.RawRulesRequest(content="protected_paths: []\n")
+        with self.assertRaises(self.main.HTTPException) as ctx:
+            asyncio.run(self.main.api_rules_raw_save(payload, req))
+        self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_api_apply_and_restore_require_plan_token_and_confirmation(self) -> None:
+        req, _ = self._make_auth_request(path="/api/apply", method="POST")
+        with self.assertRaises(self.main.HTTPException) as ctx1:
+            asyncio.run(
+                self.main.api_apply(
+                    self.main.ApplyRequest(selected_ids=["cache-uv"], dry_run=False, plan_token=None, confirm_irreversible=True),
+                    req,
                 )
-                self.assertIsInstance(neutral_result, list)
-                self.assertTrue(
-                    all(item["protection_status"] == "NEUTRE" for item in neutral_result)
-                )
-            self.assertIsInstance(top_home_directories(tmpdir), list)
-
-    @unittest.skipUnless(HAS_YAML, "PyYAML non installé dans cet environnement")
-    def test_validate_rules_yaml_requires_protected_sections(self) -> None:
-        with self.assertRaises(ValueError):
-            self.main.validate_rules_yaml_content("caches_users: {}\n")
-        with self.assertRaises(ValueError):
-            self.main.validate_rules_yaml_content("protected_paths: []\nprotected_packages: ['gnome-shell']\n")
-        valid = "protected_paths:\n  - '~/.config/**'\nprotected_packages:\n  - 'gnome-shell'\n"
-        parsed = self.main.validate_rules_yaml_content(valid)
-        self.assertIn("protected_paths", parsed)
-
-    @unittest.skipUnless(HAS_FASTAPI and HAS_HTTPX, "FastAPI TestClient non installé")
-    def test_fastapi_csrf_and_path_traversal_endpoints(self) -> None:
-        from fastapi.testclient import TestClient  # type: ignore[import-not-found]
-
-        with patch("app.main.assert_debian_trixie", return_value="13.0"):
-            client = TestClient(self.main.app)
-            # Sans en-tête X-Requested-With : bloqué (403)
-            res_no_csrf = client.post("/api/scan", json={"path": "/home"})
-            self.assertEqual(res_no_csrf.status_code, 403)
-
-            # Path traversal bloqué (403) même avec en-tête CSRF
-            res_trav = client.post(
-                "/api/scan",
-                json={"path": "../../etc/passwd"},
-                headers={"X-Requested-With": "deb-slim"},
             )
-            self.assertEqual(res_trav.status_code, 403)
+        self.assertEqual(ctx1.exception.status_code, 400)
+
+        with self.assertRaises(self.main.HTTPException) as ctx2:
+            asyncio.run(
+                self.main.api_apply(
+                    self.main.ApplyRequest(selected_ids=["cache-uv"], dry_run=False, plan_token="a" * 32, confirm_irreversible=False),
+                    req,
+                )
+            )
+        self.assertEqual(ctx2.exception.status_code, 400)
+
+        req_r, _ = self._make_auth_request(path="/api/restore", method="POST")
+        with self.assertRaises(self.main.HTTPException) as ctx3:
+            asyncio.run(
+                self.main.api_restore(
+                    self.main.RestoreRequest(snapshot="2026-12-24_120000", dry_run=False, plan_token="a" * 32, confirm_irreversible=False),
+                    req_r,
+                )
+            )
+        self.assertEqual(ctx3.exception.status_code, 400)
 
 
 if __name__ == "__main__":

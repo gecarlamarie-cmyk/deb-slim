@@ -80,6 +80,37 @@ class TestDesktopFixer(unittest.TestCase):
             self.assertFalse(bad_file.exists())
             self.assertTrue((base / "ai.mistral.lechat.desktop").is_file())
 
+    def test_fix_vibe_rejects_traversal_target_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            res = fix_vibe_desktop_files(
+                {
+                    "search_patterns": [str(base / "*.desktop.desktop")],
+                    "target_name": "../evil.desktop",
+                },
+                dry_run=False,
+            )
+            self.assertEqual(res["status"], "ERREUR")
+
+    def test_fix_vibe_detects_rename_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            first = base / "a-lechat.desktop.desktop"
+            second = base / "b-lechat.desktop.desktop"
+            first.write_text("[Desktop Entry]\nName=Vibe1\n", encoding="utf-8")
+            second.write_text("[Desktop Entry]\nName=Vibe2\n", encoding="utf-8")
+
+            res = fix_vibe_desktop_files(
+                {
+                    "search_patterns": [str(base / "*lechat*.desktop.desktop")],
+                    "target_name": "ai.mistral.lechat.desktop",
+                },
+                dry_run=False,
+            )
+            self.assertEqual(res["status"], "CONFLIT")
+            self.assertTrue(first.exists())
+            self.assertTrue(second.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

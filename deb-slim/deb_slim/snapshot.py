@@ -9,9 +9,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ from deb_slim.version import VERSION
 DEFAULT_SNAPSHOT_DIR = Path("/var/backups/deb-slim")
 FALLBACK_SNAPSHOT_DIR = Path.home() / ".local" / "share" / "deb-slim" / "snapshots"
 SNAPSHOT_RETENTION_DAYS = 30
+_TIMESTAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}_\d{6})(?:_([0-9]+))?$")
 
 
 def _select_snapshot_dir(snapshot_dir: Path | None = None) -> Path:
@@ -40,6 +43,63 @@ def _select_snapshot_dir(snapshot_dir: Path | None = None) -> Path:
         return FALLBACK_SNAPSHOT_DIR
 
 
+def get_snapshot_dir(snapshot_dir: Path | None = None) -> Path:
+    """Retourne le dossier de snapshots effectivement utilisé (avec fallback éventuel)."""
+    return _select_snapshot_dir(snapshot_dir)
+
+
+def _parse_snapshot_timestamp(timestamp: str) -> datetime | None:
+    """Valide strictement un timestamp de snapshot et retourne sa date UTC."""
+    match = _TIMESTAMP_RE.match(timestamp)
+    if not match:
+        return None
+    base_ts = match.group(1)
+    try:
+        return datetime.strptime(base_ts, "%Y-%m-%d_%H%M%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _atomic_write_text(path: Path, content: str, mode: int = 0o640) -> None:
+    """Écrit un fichier texte de façon atomique dans le même répertoire."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+            tmp_path = Path(handle.name)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except OSError:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _unique_timestamp(target_dir: Path) -> str:
+    """Génère un timestamp unique afin d'éviter l'écrasement dans la même seconde."""
+    base = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
+    candidate = base
+    counter = 1
+    while (
+        (target_dir / f"meta-{candidate}.json").exists()
+        or (target_dir / f"packages-{candidate}.tsv").exists()
+        or (target_dir / f"manual-{candidate}.txt").exists()
+    ):
+        candidate = f"{base}_{counter}"
+        counter += 1
+    return candidate
+
+
 def create_snapshot(
     snapshot_dir: Path | None = None,
     enabled_rules: list[dict[str, Any]] | None = None,
@@ -55,18 +115,25 @@ def create_snapshot(
     Retourne le chemin du fichier meta-<timestamp>.json.
     """
     target_dir = _select_snapshot_dir(snapshot_dir)
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
+    target_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+    timestamp = _unique_timestamp(target_dir)
 
-    # 1. Liste complète des paquets installés (format TSV)
+    pkg_path = target_dir / f"packages-{timestamp}.tsv"
+    manual_path = target_dir / f"manual-{timestamp}.txt"
+    meta_path = target_dir / f"meta-{timestamp}.json"
+
+    # 1. Liste complète des paquets installés (format TSV) — obligatoire et non vide
     try:
         packages = subprocess.check_output(
             ["dpkg-query", "-W", "-f", "${Package}\t${Version}\t${Status}\n"],
             text=True,
             timeout=30,
         )
-    except (subprocess.SubprocessError, FileNotFoundError):
-        packages = ""
-    (target_dir / f"packages-{timestamp}.tsv").write_text(packages, encoding="utf-8")
+    except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
+        raise RuntimeError(f"Échec de capture dpkg-query pour le snapshot : {exc}") from exc
+
+    if not packages.strip():
+        raise RuntimeError("Échec du snapshot : dpkg-query a retourné une liste de paquets vide.")
 
     # 2. Paquets marqués "manual" (installés explicitement par l'utilisateur)
     try:
@@ -75,9 +142,8 @@ def create_snapshot(
             text=True,
             timeout=15,
         )
-    except (subprocess.SubprocessError, FileNotFoundError):
-        manual = ""
-    (target_dir / f"manual-{timestamp}.txt").write_text(manual, encoding="utf-8")
+    except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
+        raise RuntimeError(f"Échec de capture apt-mark showmanual pour le snapshot : {exc}") from exc
 
     # 3. Métadonnées JSON
     if rules_path is None:
@@ -96,6 +162,7 @@ def create_snapshot(
 
     metadata = {
         "timestamp": timestamp,
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "deb_slim_version": VERSION,
         "rules_hash": (
             hashlib.sha256(rules_path.read_bytes()).hexdigest()
@@ -108,11 +175,19 @@ def create_snapshot(
         "rules_applied": [r.get("id", "") for r in (enabled_rules or [])],
         "disk_usage_before": disk_usage_dict,
     }
-    meta_path = target_dir / f"meta-{timestamp}.json"
-    meta_path.write_text(
-        json.dumps(metadata, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+
+    written: list[Path] = []
+    try:
+        _atomic_write_text(pkg_path, packages)
+        written.append(pkg_path)
+        _atomic_write_text(manual_path, manual)
+        written.append(manual_path)
+        _atomic_write_text(meta_path, json.dumps(metadata, indent=2, ensure_ascii=False))
+        written.append(meta_path)
+    except OSError as exc:
+        for created in written:
+            created.unlink(missing_ok=True)
+        raise RuntimeError(f"Échec d'écriture atomique du snapshot : {exc}") from exc
 
     return meta_path
 
@@ -125,16 +200,14 @@ def list_snapshots(snapshot_dir: Path | None = None) -> list[dict[str, Any]]:
     for meta_file in sorted(target_dir.glob("meta-*.json"), reverse=True):
         try:
             data = json.loads(meta_file.read_text(encoding="utf-8"))
-            timestamp = data.get("timestamp", "")
-            # Déterminer l'âge du snapshot
-            try:
-                snap_dt = datetime.strptime(timestamp, "%Y-%m-%d_%H%M%S").replace(
-                    tzinfo=timezone.utc
-                )
-                age_days = (datetime.now(timezone.utc) - snap_dt).days
-            except ValueError:
-                age_days = 999
+            if not isinstance(data, dict):
+                continue
+            timestamp = str(data.get("timestamp", ""))
+            snap_dt = _parse_snapshot_timestamp(timestamp)
+            if snap_dt is None:
+                continue
 
+            age_days = max(0, (datetime.now(timezone.utc) - snap_dt).days)
             if age_days < 7:
                 badge = "recent"
             elif age_days <= SNAPSHOT_RETENTION_DAYS:
@@ -142,14 +215,15 @@ def list_snapshots(snapshot_dir: Path | None = None) -> list[dict[str, Any]]:
             else:
                 badge = "expired"
 
-            # Vérifier que les fichiers associés existent
+            # Vérifier que les fichiers associés existent et que packages n'est pas vide
             pkg_file = target_dir / f"packages-{timestamp}.tsv"
             manual_file = target_dir / f"manual-{timestamp}.txt"
+            pkg_valid = pkg_file.is_file() and pkg_file.stat().st_size > 0
 
             snapshots.append({
                 "timestamp": timestamp,
                 "meta_file": str(meta_file),
-                "packages_file": str(pkg_file) if pkg_file.is_file() else None,
+                "packages_file": str(pkg_file) if pkg_valid else None,
                 "manual_file": str(manual_file) if manual_file.is_file() else None,
                 "deb_slim_version": data.get("deb_slim_version", "unknown"),
                 "rules_applied": data.get("rules_applied", []),
@@ -195,10 +269,12 @@ def rotate_snapshots(
     for meta_file in target_dir.glob("meta-*.json"):
         try:
             data = json.loads(meta_file.read_text(encoding="utf-8"))
-            timestamp = data.get("timestamp", "")
-            snap_dt = datetime.strptime(timestamp, "%Y-%m-%d_%H%M%S").replace(
-                tzinfo=timezone.utc
-            )
+            if not isinstance(data, dict):
+                continue
+            timestamp = str(data.get("timestamp", ""))
+            snap_dt = _parse_snapshot_timestamp(timestamp)
+            if snap_dt is None:
+                continue
             if snap_dt < cutoff:
                 # Supprimer les 3 fichiers du snapshot
                 for suffix, ext in (("meta", ".json"), ("packages", ".tsv"), ("manual", ".txt")):

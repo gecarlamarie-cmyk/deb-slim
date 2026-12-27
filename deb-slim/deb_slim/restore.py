@@ -2,10 +2,21 @@
 
 Calcule la différence entre l'état snapshoté et l'état actuel,
 puis réinstalle les paquets manquants en excluant les paquets protégés.
+
+Limites connues de la restauration (v1.1.x) :
+- Le fichier `manual-<timestamp>.txt` est archivé pour référence mais les
+  marques `apt-mark manual/auto` ne sont pas réappliquées automatiquement.
+- Les versions exactes enregistrées dans `packages-<timestamp>.tsv` ne sont
+  pas épinglées : APT réinstalle la version courante disponible dans les dépôts.
+- Les fichiers personnels supprimés (caches, doublons AppImage/.deb) et la
+  configuration système ne sont pas couverts par les snapshots dpkg.
+- La restauration nécessite une connectivité ou des dépôts APT fonctionnels.
 """
 
 from __future__ import annotations
 
+import logging
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -16,6 +27,15 @@ from deb_slim.rules_engine import (
     load_rules_config,
 )
 from deb_slim.snapshot import find_snapshot, get_latest_snapshot
+
+_logger = logging.getLogger("deb-slim")
+
+APT_DPKG_OPTS: tuple[str, ...] = (
+    "-o",
+    "Dpkg::Options::=--force-confdef",
+    "-o",
+    "Dpkg::Options::=--force-confold",
+)
 
 
 def _load_snapshot_packages(snapshot_tsv: Path) -> set[str]:
@@ -29,21 +49,23 @@ def _load_snapshot_packages(snapshot_tsv: Path) -> set[str]:
 
 
 def _get_current_packages() -> set[str]:
-    """Retourne la liste actuelle des paquets installés."""
+    """Retourne la liste actuelle des paquets installés via dpkg-query."""
     try:
         output = subprocess.check_output(
             ["dpkg-query", "-W", "-f", "${Package}\t${Status}\n"],
             text=True,
             timeout=30,
         )
-    except (subprocess.SubprocessError, FileNotFoundError):
-        return set()
+    except (subprocess.SubprocessError, FileNotFoundError, OSError) as exc:
+        raise RuntimeError(f"Échec de lecture des paquets installés (dpkg-query) : {exc}") from exc
 
     packages: set[str] = set()
     for line in output.splitlines():
         parts = line.split("\t")
         if len(parts) >= 2 and "install ok installed" in parts[1]:
             packages.add(parts[0])
+    if not packages:
+        raise RuntimeError("dpkg-query a retourné une liste de paquets installés vide.")
     return packages
 
 
@@ -52,7 +74,8 @@ def _load_protected_packages(rules_path: Path | None = None) -> list[str]:
     try:
         config = load_rules_config(rules_path)
         return list(config.get("protected_packages") or DEFAULT_PROTECTED_PACKAGES)
-    except Exception:
+    except Exception as exc:
+        _logger.warning("Repli sur DEFAULT_PROTECTED_PACKAGES (échec lecture rules.yaml) : %s", exc)
         return list(DEFAULT_PROTECTED_PACKAGES)
 
 
@@ -122,9 +145,9 @@ def simulate_restore(
             text=True,
             timeout=60,
             check=False,
-            env={"LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+            env={"LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
         )
-    except (FileNotFoundError, subprocess.SubprocessError) as exc:
+    except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
         return {
             "safe": False,
             "packages": packages,
@@ -134,6 +157,15 @@ def simulate_restore(
         }
 
     output = f"{proc.stdout}\n{proc.stderr}".strip()
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or output or f"code retour {proc.returncode}"
+        return {
+            "safe": False,
+            "packages": packages,
+            "count": len(packages),
+            "reason": f"Échec simulation apt (code {proc.returncode}) : {detail}",
+            "raw_output": output,
+        }
 
     # Parser la sortie pour vérifier qu'aucun paquet protégé n'est affecté
     from deb_slim.rules_engine import parse_apt_simulate_removals
@@ -202,15 +234,16 @@ def execute_restore(
 
     try:
         proc = subprocess.run(
-            ["apt-get", "install", "-y", *packages],
+            ["apt-get", "install", "-y", *APT_DPKG_OPTS, *packages],
             capture_output=True,
             text=True,
             timeout=300,
             check=False,
+            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"},
         )
         output = f"{proc.stdout}\n{proc.stderr}".strip()
         success = proc.returncode == 0
-    except (FileNotFoundError, subprocess.SubprocessError) as exc:
+    except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
         return {
             "status": "ERROR",
             "dry_run": False,
@@ -239,10 +272,12 @@ def restore_from_snapshot(
     snapshot_dir: Path | None = None,
     dry_run: bool = True,
     rules_path: Path | None = None,
+    allow_expired: bool = False,
 ) -> dict[str, Any]:
     """Restaure le système à partir d'un snapshot.
 
     Si timestamp est None, utilise le snapshot le plus récent.
+    Refuse les snapshots expirés (>30 jours) sauf si allow_expired=True.
     """
     if timestamp is None:
         snapshot = get_latest_snapshot(snapshot_dir)
@@ -263,6 +298,21 @@ def restore_from_snapshot(
             "simulation": "",
         }
 
+    if snapshot.get("badge") == "expired" and not allow_expired:
+        return {
+            "status": "EXPIRED",
+            "dry_run": dry_run,
+            "packages": [],
+            "count": 0,
+            "reason": (
+                f"Snapshot {snapshot['timestamp']} expiré ({snapshot.get('age_days', '?')}j) ; "
+                "restauration refusée."
+            ),
+            "simulation": "",
+            "snapshot_timestamp": snapshot["timestamp"],
+            "snapshot_version": snapshot.get("deb_slim_version", "unknown"),
+        }
+
     packages_file = snapshot.get("packages_file")
     if not packages_file or not Path(packages_file).is_file():
         return {
@@ -270,12 +320,39 @@ def restore_from_snapshot(
             "dry_run": dry_run,
             "packages": [],
             "count": 0,
-            "reason": f"Fichier packages introuvable pour le snapshot {snapshot['timestamp']}",
+            "reason": f"Fichier packages introuvable ou vide pour le snapshot {snapshot['timestamp']}",
             "simulation": "",
+            "snapshot_timestamp": snapshot["timestamp"],
+            "snapshot_version": snapshot.get("deb_slim_version", "unknown"),
+        }
+
+    snapshot_pkgs = _load_snapshot_packages(Path(packages_file))
+    if not snapshot_pkgs:
+        return {
+            "status": "INVALID_SNAPSHOT",
+            "dry_run": dry_run,
+            "packages": [],
+            "count": 0,
+            "reason": f"Le snapshot {snapshot['timestamp']} ne contient aucun paquet installé valide.",
+            "simulation": "",
+            "snapshot_timestamp": snapshot["timestamp"],
+            "snapshot_version": snapshot.get("deb_slim_version", "unknown"),
         }
 
     protected = _load_protected_packages(rules_path)
-    to_reinstall = compute_restore_diff(Path(packages_file), protected)
+    try:
+        to_reinstall = compute_restore_diff(Path(packages_file), protected)
+    except (RuntimeError, OSError) as exc:
+        return {
+            "status": "ERROR",
+            "dry_run": dry_run,
+            "packages": [],
+            "count": 0,
+            "reason": str(exc),
+            "simulation": "",
+            "snapshot_timestamp": snapshot["timestamp"],
+            "snapshot_version": snapshot.get("deb_slim_version", "unknown"),
+        }
 
     result = execute_restore(to_reinstall, dry_run=dry_run, protected_packages=protected)
     result["snapshot_timestamp"] = snapshot["timestamp"]

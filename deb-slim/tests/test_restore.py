@@ -159,6 +159,98 @@ class TestRestore(unittest.TestCase):
 
         self.assertEqual(result["status"], "BLOCKED")
 
+    def test_get_current_packages_failure_returns_error(self) -> None:
+        """Échec dpkg-query lors du diff ne tente pas de tout réinstaller."""
+        import json
+        import subprocess
+        from deb_slim.restore import restore_from_snapshot
+
+        ts = "2026-12-24_120000"
+        (self.snapshot_dir / f"meta-{ts}.json").write_text(
+            json.dumps({"timestamp": ts, "deb_slim_version": "1.1.0"}),
+            encoding="utf-8",
+        )
+        self._write_snapshot("evolution\t3.44-1\tinstall ok installed\n", name=f"packages-{ts}.tsv")
+
+        with patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, ["dpkg-query"])):
+            res = restore_from_snapshot(timestamp=ts, snapshot_dir=self.snapshot_dir, dry_run=True)
+
+        self.assertEqual(res["status"], "ERROR")
+        self.assertEqual(res["packages"], [])
+
+    def test_simulate_restore_fails_on_nonzero_and_purg(self) -> None:
+        """Échec apt-get --simulate et Purg protégé bloquent la restauration."""
+        with patch(
+            "subprocess.run",
+            return_value=MagicMock(returncode=100, stdout="", stderr="broken deps"),
+        ):
+            res_err = simulate_restore(["evolution"], protected_packages=["libc6"])
+        self.assertFalse(res_err["safe"])
+
+        with patch(
+            "subprocess.run",
+            return_value=MagicMock(returncode=0, stdout="Purg libc6 [2.41-1]\n", stderr=""),
+        ):
+            res_purg = simulate_restore(["evolution"], protected_packages=["libc6"])
+        self.assertFalse(res_purg["safe"])
+        self.assertIn("libc6", res_purg["reason"])
+
+    def test_execute_restore_apply_uses_noninteractive_env(self) -> None:
+        """L'installation réelle APT utilise DEBIAN_FRONTEND=noninteractive."""
+        seen_envs = []
+
+        def mock_run(cmd, **kwargs):
+            seen_envs.append((cmd, kwargs.get("env", {})))
+            if "--simulate" in cmd:
+                return MagicMock(returncode=0, stdout="Inst evolution\n", stderr="")
+            return MagicMock(returncode=0, stdout="ok", stderr="")
+
+        with patch("subprocess.run", side_effect=mock_run):
+            res = execute_restore(["evolution"], dry_run=False, protected_packages=[])
+
+        self.assertEqual(res["status"], "RESTORED")
+        install_calls = [(c, e) for c, e in seen_envs if "--simulate" not in c]
+        self.assertEqual(len(install_calls), 1)
+        self.assertEqual(install_calls[0][1].get("DEBIAN_FRONTEND"), "noninteractive")
+        self.assertIn("Dpkg::Options::=--force-confold", install_calls[0][0])
+
+    def test_restore_rejects_expired_and_empty_snapshots(self) -> None:
+        """Refuse les snapshots expirés (sauf allow_expired) et les TSV vides."""
+        import json
+        from deb_slim.restore import restore_from_snapshot
+
+        old_ts = "2020-01-01_000000"
+        (self.snapshot_dir / f"meta-{old_ts}.json").write_text(
+            json.dumps({"timestamp": old_ts, "deb_slim_version": "1.1.0"}),
+            encoding="utf-8",
+        )
+        self._write_snapshot("evolution\t3.44-1\tinstall ok installed\n", name=f"packages-{old_ts}.tsv")
+
+        res_exp = restore_from_snapshot(timestamp=old_ts, snapshot_dir=self.snapshot_dir, dry_run=True)
+        self.assertEqual(res_exp["status"], "EXPIRED")
+
+        with (
+            patch("subprocess.check_output", return_value="bash\tinstall ok installed\nevolution\tinstall ok installed\n"),
+            patch("deb_slim.restore._load_protected_packages", return_value=[]),
+        ):
+            res_allowed = restore_from_snapshot(
+                timestamp=old_ts,
+                snapshot_dir=self.snapshot_dir,
+                dry_run=True,
+                allow_expired=True,
+            )
+        self.assertEqual(res_allowed["status"], "DRY_RUN_OK")
+
+        empty_ts = "2026-12-24_120001"
+        (self.snapshot_dir / f"meta-{empty_ts}.json").write_text(
+            json.dumps({"timestamp": empty_ts, "deb_slim_version": "1.1.0"}),
+            encoding="utf-8",
+        )
+        self._write_snapshot("", name=f"packages-{empty_ts}.tsv")
+
+        res_empty = restore_from_snapshot(timestamp=empty_ts, snapshot_dir=self.snapshot_dir, dry_run=True)
+        self.assertEqual(res_empty["status"], "INVALID_SNAPSHOT")
+
 
 if __name__ == "__main__":
     unittest.main()

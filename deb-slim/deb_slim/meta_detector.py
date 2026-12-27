@@ -42,6 +42,7 @@ GNOME_CRITICAL_PACKAGES: tuple[str, ...] = (
     "gnome-settings-daemon-common",
     "mutter",
     "libmutter-14-0",
+    "libmutter-*",
 )
 
 

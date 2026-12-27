@@ -4,13 +4,13 @@
 # Usage :
 #   curl -fsSL https://raw.githubusercontent.com/<user>/deb-slim/main/install.sh | sudo bash
 # Variables d'environnement optionnelles :
-#   DEB_SLIM_REPO="owner/deb-slim"
-#   DEB_SLIM_VERSION="1.0.0"
+#   DEB_SLIM_REPO="gecarlamarie-cmyk/deb-slim"
+#   DEB_SLIM_VERSION="1.1.0"
 # =============================================================================
 set -euo pipefail
 
-REPO="${DEB_SLIM_REPO:-<user>/deb-slim}"
-VERSION="${DEB_SLIM_VERSION:-1.0.0}"
+REPO="${DEB_SLIM_REPO:-gecarlamarie-cmyk/deb-slim}"
+VERSION="${DEB_SLIM_VERSION:-1.1.0}"
 PKG_FILE="deb-slim_${VERSION}_amd64.deb"
 BASE_URL="https://github.com/${REPO}/releases/download/v${VERSION}"
 

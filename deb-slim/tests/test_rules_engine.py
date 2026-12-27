@@ -117,6 +117,46 @@ class TestRulesEngine(unittest.TestCase):
             {"linux-image-6.12.8-amd64", "linux-image-6.12.1-amd64"},
         )
 
+    def test_parse_apt_simulate_removals_includes_purg(self) -> None:
+        from deb_slim.rules_engine import parse_apt_simulate_removals
+
+        output = (
+            "Remv evolution [3.54-1]\n"
+            "Purg gnome-shell [48.1-1]\n"
+            "Inst foo [1.0]\n"
+        )
+        self.assertEqual(parse_apt_simulate_removals(output), ["evolution", "gnome-shell"])
+
+    def test_simulate_apt_remove_fails_closed_on_nonzero_exit(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from deb_slim.rules_engine import simulate_apt_remove
+
+        with patch(
+            "subprocess.run",
+            return_value=MagicMock(returncode=100, stdout="", stderr="E: Broken packages"),
+        ):
+            res = simulate_apt_remove("evolution", protected_packages=["gnome-shell"])
+
+        self.assertFalse(res["safe"])
+        self.assertEqual(res["status"], "ERREUR_SIMULATION")
+        self.assertIn("Broken packages", res["reason"])
+
+    def test_kernel_retention_exact_match_avoids_substring_collision(self) -> None:
+        installed = [
+            "linux-image-6.12.1-amd64",
+            "linux-image-6.12.10-amd64",
+            "linux-image-6.12.11-amd64",
+        ]
+        plan = select_kernels_to_remove(
+            installed,
+            current_release="6.12.1-amd64",
+            keep_current=True,
+            keep_one_backup=True,
+        )
+        self.assertIn("linux-image-6.12.1-amd64", plan["kept"])
+        self.assertIn("linux-image-6.12.11-amd64", plan["kept"])
+        self.assertEqual(plan["removable"], ["linux-image-6.12.10-amd64"])
+
 
 if __name__ == "__main__":
     unittest.main()

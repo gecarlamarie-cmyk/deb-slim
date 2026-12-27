@@ -1,11 +1,15 @@
 (function () {
-  const CSRF_HEADER = { "X-Requested-With": "deb-slim" };
-
   const state = {
     rules: [],
     selected: new Set(),
     searchQuery: "",
     scanStack: [],
+    csrfToken: null,
+    authenticated: false,
+    applyPlanToken: null,
+    applyPlanKey: "",
+    restorePlanToken: null,
+    restoreSnapshotTs: null,
   };
 
   function escapeHtml(value) {
@@ -23,7 +27,7 @@
     toast.className = `toast toast-${type}`;
     toast.textContent = message;
     container.appendChild(toast);
-    setTimeout(() => toast.remove(), 4200);
+    setTimeout(() => toast.remove(), 4500);
   }
 
   function setButtonLoading(btnId, loading) {
@@ -34,27 +38,89 @@
     if (spinner) spinner.classList.toggle("hidden", !loading);
   }
 
+  function setWorkerUnavailable(unavailable) {
+    const banner = document.getElementById("worker-banner");
+    if (banner) banner.classList.toggle("hidden", !unavailable);
+  }
+
+  function setAuthenticatedUI(authenticated) {
+    state.authenticated = authenticated;
+    const overlay = document.getElementById("auth-overlay");
+    const logoutBtn = document.getElementById("btn-logout");
+    if (overlay) overlay.classList.toggle("hidden", authenticated);
+    if (logoutBtn) logoutBtn.classList.toggle("hidden", !authenticated);
+    if (!authenticated) {
+      state.csrfToken = null;
+      state.applyPlanToken = null;
+      state.applyPlanKey = "";
+      state.restorePlanToken = null;
+      state.restoreSnapshotTs = null;
+      updateSelectedCounter();
+    }
+  }
+
+  function selectionKey() {
+    return Array.from(state.selected).sort().join("|");
+  }
+
+  function invalidateApplyToken() {
+    state.applyPlanToken = null;
+    state.applyPlanKey = "";
+    updateSelectedCounter();
+  }
+
   async function apiFetch(url, options = {}) {
+    const method = (options.method || "GET").toUpperCase();
     const headers = { ...(options.headers || {}) };
-    if (options.method && options.method.toUpperCase() !== "GET") {
-      Object.assign(headers, CSRF_HEADER);
+    if (method !== "GET") {
+      headers["X-Requested-With"] = "deb-slim";
+      if (state.csrfToken) {
+        headers["X-CSRF-Token"] = state.csrfToken;
+      }
       if (options.body && !headers["Content-Type"]) {
         headers["Content-Type"] = "application/json";
       }
     }
-    const res = await fetch(url, { ...options, headers });
+    const res = await fetch(url, { ...options, method, headers, credentials: "same-origin" });
     let data = null;
     try {
       data = await res.json();
     } catch {
       data = {};
     }
+
+    if (res.status === 503 && url !== "/api/auth/login") {
+      setWorkerUnavailable(true);
+    } else if (res.ok) {
+      setWorkerUnavailable(false);
+    }
+
+    if (res.status === 401 && url !== "/api/auth/login") {
+      setAuthenticatedUI(false);
+    }
+
     if (!res.ok) {
       const detail = data?.detail || `Erreur HTTP ${res.status}`;
-      showToast(detail, "error");
-      throw new Error(detail);
+      if (!options.silentError) {
+        showToast(detail, "error");
+      }
+      const err = new Error(detail);
+      err.status = res.status;
+      throw err;
     }
     return data;
+  }
+
+  async function pollJob(jobId, timeoutMs = 300000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const job = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+      if (job.status !== "RUNNING") {
+        return job;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    }
+    throw new Error("Délai dépassé en attente du job privilégié.");
   }
 
   function fmtBytes(bytes) {
@@ -72,7 +138,11 @@
     document.getElementById("selected-counter").textContent =
       `${state.selected.size} règle(s) cochée(s)`;
     const applyBtn = document.getElementById("btn-apply-real");
-    if (applyBtn) applyBtn.disabled = state.selected.size === 0;
+    const hasFreshToken =
+      Boolean(state.applyPlanToken) &&
+      state.selected.size > 0 &&
+      state.applyPlanKey === selectionKey();
+    if (applyBtn) applyBtn.disabled = !hasFreshToken;
   }
 
   function switchTab(tab) {
@@ -92,9 +162,76 @@
       config: "Configuration",
     };
     document.getElementById("breadcrumb").textContent = `deb-slim / ${labels[tab] || tab}`;
+    if (!state.authenticated) return;
     if (tab === "history") loadHistory();
     if (tab === "snapshots") loadSnapshots();
     if (tab === "config" && !document.getElementById("yaml-editor").value) loadRawYaml();
+  }
+
+  async function loadAllData() {
+    await Promise.all([
+      loadDashboard(),
+      loadRules(),
+      loadMetaPackages(),
+      loadSnapshots(),
+    ]);
+  }
+
+  async function checkAuthStatus() {
+    try {
+      const data = await apiFetch("/api/auth/status", { silentError: true });
+      if (data.authenticated && data.csrf_token) {
+        state.csrfToken = data.csrf_token;
+        setAuthenticatedUI(true);
+        await loadAllData();
+      } else {
+        setAuthenticatedUI(false);
+        const errEl = document.getElementById("auth-error");
+        if (!data.auth_configured && errEl) {
+          errEl.textContent = "Authentification non configurée (/etc/deb-slim/web-auth.hash absent).";
+          errEl.classList.remove("hidden");
+        }
+      }
+    } catch {
+      setAuthenticatedUI(false);
+    }
+  }
+
+  async function handleLogin(ev) {
+    ev.preventDefault();
+    const input = document.getElementById("auth-token-input");
+    const errEl = document.getElementById("auth-error");
+    const token = (input.value || "").trim();
+    if (!token) return;
+    errEl.classList.add("hidden");
+    setButtonLoading("btn-auth-submit", true);
+    try {
+      const data = await apiFetch("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ token }),
+        silentError: true,
+      });
+      input.value = "";
+      state.csrfToken = data.csrf_token;
+      setAuthenticatedUI(true);
+      showToast("Session ouverte", "success");
+      await loadAllData();
+    } catch (err) {
+      errEl.textContent = err.message || "Connexion refusée.";
+      errEl.classList.remove("hidden");
+    } finally {
+      setButtonLoading("btn-auth-submit", false);
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await apiFetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // Déconnexion locale immédiate même si le serveur renvoie 401
+    }
+    setAuthenticatedUI(false);
+    showToast("Session fermée", "info");
   }
 
   async function loadDashboard() {
@@ -210,6 +347,7 @@
       groups.get(r.category).push(r);
     }
     const labels = {
+      gnome_minimal: "0. Mode GNOME minimal",
       caches_users: "1. Caches utilisateurs",
       duplicate_apps: "1b. Doublons AppImage / .deb",
       apt: "3. Paquets APT",
@@ -259,7 +397,7 @@
         const id = ev.target.dataset.ruleId;
         if (ev.target.checked) state.selected.add(id);
         else state.selected.delete(id);
-        updateSelectedCounter();
+        invalidateApplyToken();
       });
     });
     updateSelectedCounter();
@@ -274,8 +412,9 @@
         method: "POST",
         body: JSON.stringify({ path, max_depth: 3, prefer_ncdu: true }),
       });
+      const truncNote = data.truncated ? " · (arbre tronqué)" : "";
       document.getElementById("scan-meta").textContent =
-        `Moteur : ${data.engine} · Racine : ${data.root}`;
+        `Moteur : ${data.engine} · Racine : ${data.root}${truncNote}`;
       state.scanStack = [data.tree];
       renderScanNode();
       showToast(`Scan terminé (${data.engine})`, "success");
@@ -321,47 +460,99 @@
     });
   }
 
-  async function runApply(dryRun) {
-    setButtonLoading("btn-run-dryrun", true);
-    try {
-      const report = await apiFetch("/api/apply", {
-        method: "POST",
-        body: JSON.stringify({ selected_ids: Array.from(state.selected), dry_run: dryRun }),
-      });
-      switchTab("dryrun");
-      document.getElementById("dryrun-summary").innerHTML = `
-        <div class="metric-card"><div class="metric-label">Mode</div><div class="metric-value">${escapeHtml(report.mode)}</div></div>
-        <div class="metric-card"><div class="metric-label">Traités</div><div class="metric-value">${escapeHtml(report.removed_count)}</div></div>
-        <div class="metric-card"><div class="metric-label">Ignorés / Protégés</div><div class="metric-value">${escapeHtml(report.skipped_count)}</div></div>
-        <div class="metric-card"><div class="metric-label">Volume mesuré</div><div class="metric-value">${escapeHtml(report.reclaimed_human)}</div></div>
-      `;
-      document.getElementById("dryrun-body").innerHTML = (report.items || [])
-        .map(
-          (it) => `<tr>
-            <td>${escapeHtml(it.decision)}</td>
-            <td class="mono">${escapeHtml(it.target)}</td>
-            <td>${escapeHtml(it.status)}</td>
-            <td class="right">${escapeHtml(it.size_human)}</td>
-          </tr>`
-        )
-        .join("");
+  function renderReport(report, dryRun) {
+    const hasErrors =
+      report.status === "ERROR" ||
+      report.status === "PARTIAL_ERROR" ||
+      Number(report.error_count) > 0;
+    const errLabel = hasErrors ? ` · ${escapeHtml(report.error_count || 1)} erreur(s)` : "";
+    document.getElementById("dryrun-summary").innerHTML = `
+      <div class="metric-card"><div class="metric-label">Mode</div><div class="metric-value">${escapeHtml(report.mode)}</div></div>
+      <div class="metric-card"><div class="metric-label">Traités</div><div class="metric-value">${escapeHtml(report.removed_count)}</div></div>
+      <div class="metric-card"><div class="metric-label">Ignorés / Protégés</div><div class="metric-value">${escapeHtml(report.skipped_count)}${errLabel}</div></div>
+      <div class="metric-card"><div class="metric-label">Volume mesuré</div><div class="metric-value">${escapeHtml(report.reclaimed_human)}</div></div>
+    `;
+    document.getElementById("dryrun-body").innerHTML = (report.items || [])
+      .map(
+        (it) => `<tr>
+          <td>${escapeHtml(it.decision)}</td>
+          <td class="mono">${escapeHtml(it.target)}</td>
+          <td>${escapeHtml(it.status)}</td>
+          <td class="right">${escapeHtml(it.size_human)}</td>
+        </tr>`
+      )
+      .join("") || (report.error ? `<tr><td colspan="4" class="risk-blocked">${escapeHtml(report.error)}</td></tr>` : "");
+    if (hasErrors) {
+      showToast(
+        report.error || `Exécution terminée avec ${report.error_count || 1} erreur(s)`,
+        "error"
+      );
+    } else {
       showToast(
         dryRun
           ? `Dry-run terminé (${report.reclaimed_human})`
           : `Application terminée (${report.reclaimed_human})`,
         dryRun ? "info" : "success"
       );
-      if (!dryRun) loadDashboard();
+    }
+  }
+
+  async function runApply(dryRun) {
+    if (dryRun && state.selected.size === 0) {
+      showToast("Cochez au moins une règle avant de lancer une simulation.", "warning");
+      return;
+    }
+    setButtonLoading("btn-run-dryrun", true);
+    try {
+      if (dryRun) {
+        const currentKey = selectionKey();
+        const report = await apiFetch("/api/apply", {
+          method: "POST",
+          body: JSON.stringify({ selected_ids: Array.from(state.selected), dry_run: true }),
+        });
+        state.applyPlanToken = report.plan_token || null;
+        state.applyPlanKey = state.applyPlanToken ? currentKey : "";
+        switchTab("dryrun");
+        renderReport(report, true);
+        updateSelectedCounter();
+      } else {
+        const token = state.applyPlanToken;
+        if (!token) {
+          showToast("Lancez d'abord un dry-run pour obtenir un jeton de validation.", "warning");
+          return;
+        }
+        invalidateApplyToken();
+        const started = await apiFetch("/api/apply", {
+          method: "POST",
+          body: JSON.stringify({
+            selected_ids: Array.from(state.selected),
+            dry_run: false,
+            plan_token: token,
+            confirm_irreversible: true,
+          }),
+        });
+        showToast("Exécution privilégiée en cours…", "info");
+        const finished = await pollJob(started.job_id);
+        switchTab("dryrun");
+        if (finished.report) {
+          renderReport(finished.report, false);
+        } else if (finished.error) {
+          showToast(finished.error.message || "Échec de l'exécution.", "error");
+        }
+        loadDashboard();
+        loadSnapshots();
+      }
     } catch {
       // Toast déjà affiché
     } finally {
       setButtonLoading("btn-run-dryrun", false);
+      updateSelectedCounter();
     }
   }
 
   function openApplyModal() {
-    if (state.selected.size === 0) {
-      showToast("Cochez au moins une règle avant d'appliquer.", "warning");
+    if (!state.applyPlanToken || state.applyPlanKey !== selectionKey()) {
+      showToast("Relancez un dry-run correspondant à votre sélection avant d'appliquer.", "warning");
       return;
     }
     const list = document.getElementById("apply-modal-list");
@@ -378,6 +569,30 @@
 
   function closeApplyModal() {
     document.getElementById("apply-modal").classList.add("hidden");
+  }
+
+  function openRestoreModal(data, timestamp) {
+    state.restorePlanToken = data.plan_token || null;
+    state.restoreSnapshotTs = timestamp;
+    document.getElementById("restore-modal-reason").textContent =
+      data.reason || `${data.count || 0} paquet(s) seraient réinstallés depuis ${timestamp}.`;
+    const pkgs = (data.packages || []).slice(0, 30);
+    const extra = (data.packages || []).length > 30
+      ? `<div class="meta-line">… et ${(data.packages || []).length - 30} autre(s)</div>`
+      : "";
+    document.getElementById("restore-modal-list").innerHTML =
+      pkgs.map((p) => `<div>• ${escapeHtml(p)}</div>`).join("") + extra;
+    const chk = document.getElementById("restore-confirm-check");
+    const btn = document.getElementById("btn-restore-confirm");
+    chk.checked = false;
+    btn.disabled = true;
+    document.getElementById("restore-modal").classList.remove("hidden");
+  }
+
+  function closeRestoreModal() {
+    document.getElementById("restore-modal").classList.add("hidden");
+    state.restorePlanToken = null;
+    state.restoreSnapshotTs = null;
   }
 
   async function loadHistory() {
@@ -419,24 +634,6 @@
     }
   }
 
-  async function saveRawYaml() {
-    const content = document.getElementById("yaml-editor").value;
-    setButtonLoading("btn-save-yaml", true);
-    try {
-      const data = await apiFetch("/api/rules/raw", {
-        method: "POST",
-        body: JSON.stringify({ content }),
-      });
-      document.getElementById("yaml-sha").textContent = `sha256: ${(data.sha256 || "").slice(0, 16)}…`;
-      showToast("rules.yaml validé et sauvegardé", "success");
-      await loadRules();
-    } catch {
-      // Toast d'erreur déjà affiché
-    } finally {
-      setButtonLoading("btn-save-yaml", false);
-    }
-  }
-
   async function loadMetaPackages() {
     try {
       const data = await apiFetch("/api/meta-packages");
@@ -445,17 +642,17 @@
 
       if (data.installed && data.installed.length > 0 && data.has_gnome_meta) {
         const versions = data.installed_with_versions || [];
-        const versionStr = versions.map(v => `${v.name} (v${v.version})`).join(", ");
+        const versionStr = versions.map((v) => `${v.name} (v${v.version})`).join(", ");
         const blockedCount = (data.blocked_rules || []).length;
         const gnomeMinimalEnabled = data.gnome_minimal_enabled;
 
         if (!gnomeMinimalEnabled) {
           banner.innerHTML = `
             <strong>⚠️ Méta-paquet détecté : ${escapeHtml(versionStr)}</strong><br>
-            Les règles apt qui ciblent ses dépendances (${blockedCount} règle(s)) sont
+            Les règles apt qui ciblent ses dépendances (${escapeHtml(blockedCount)} règle(s)) sont
             <strong>BLOQUÉES</strong> par défaut pour protéger GNOME.<br>
-            Activez le mode <strong>« GNOME minimal »</strong> dans la configuration
-            pour les débloquer (nécessite un redémarrage).
+            Activez le mode <strong>« GNOME minimal »</strong> via <code>sudo</code> dans
+            <code>/etc/deb-slim/rules.yaml</code> pour les débloquer (redémarrage requis).
           `;
           banner.classList.remove("hidden");
         } else {
@@ -473,7 +670,7 @@
         banner.classList.add("hidden");
       }
     } catch {
-      // Ignorer les erreurs de chargement du banner
+      // Ignorer
     }
   }
 
@@ -487,8 +684,8 @@
       const snapshots = data.snapshots || [];
       if (summary) {
         summary.innerHTML = `
-          <div class="metric-card"><div class="metric-value">${snapshots.length}</div><div class="metric-label">Snapshot(s)</div></div>
-          <div class="metric-card"><div class="metric-value" style="font-size:0.9rem;">${data.latest || "—"}</div><div class="metric-label">Plus récent</div></div>
+          <div class="metric-card"><div class="metric-value">${escapeHtml(snapshots.length)}</div><div class="metric-label">Snapshot(s)</div></div>
+          <div class="metric-card"><div class="metric-value" style="font-size:0.9rem;">${escapeHtml(data.latest || "—")}</div><div class="metric-label">Plus récent</div></div>
         `;
       }
 
@@ -499,7 +696,7 @@
         return;
       }
 
-      tbody.innerHTML = snapshots.map(s => {
+      tbody.innerHTML = snapshots.map((s) => {
         const badgeEmoji = { recent: "🟢", old: "🟡", expired: "🔴" }[s.badge] || "⚪";
         const badgeLabel = { recent: "Récent", old: "Ancien", expired: "Expiré" }[s.badge] || s.badge;
         const rulesStr = (s.rules_applied || []).join(", ") || "—";
@@ -508,23 +705,19 @@
           <tr>
             <td class="mono">${escapeHtml(s.timestamp)}</td>
             <td>${escapeHtml(s.deb_slim_version)}</td>
-            <td class="right">${s.age_days}j</td>
-            <td><span class="protection-badge">${badgeEmoji} ${badgeLabel}</span></td>
+            <td class="right">${escapeHtml(s.age_days)}j</td>
+            <td><span class="protection-badge">${escapeHtml(badgeEmoji)} ${escapeHtml(badgeLabel)}</span></td>
             <td>${escapeHtml(rulesStr)}</td>
             <td>
-              ${canRestore ? `<button class="btn-secondary btn-restore" data-timestamp="${escapeHtml(s.timestamp)}" data-dry-run="true">Dry-run</button>
-              <button class="btn-danger btn-restore" data-timestamp="${escapeHtml(s.timestamp)}" data-dry-run="false">Restaurer</button>` : "<span style='color:#9ca3af'>—</span>"}
+              ${canRestore ? `<button class="btn-secondary btn-restore" data-timestamp="${escapeHtml(s.timestamp)}">Simuler &amp; restaurer</button>` : "<span style='color:#9ca3af'>—</span>"}
             </td>
           </tr>
         `;
       }).join("");
 
-      // Bind restore buttons
-      tbody.querySelectorAll(".btn-restore").forEach(btn => {
+      tbody.querySelectorAll(".btn-restore").forEach((btn) => {
         btn.addEventListener("click", () => {
-          const timestamp = btn.dataset.timestamp;
-          const dryRun = btn.dataset.dryRun === "true";
-          restoreSnapshot(timestamp, dryRun);
+          simulateRestore(btn.dataset.timestamp);
         });
       });
     } catch {
@@ -532,34 +725,60 @@
     }
   }
 
-  async function restoreSnapshot(timestamp, dryRun) {
-    const action = dryRun ? "simulation" : "RESTAURATION RÉELLE";
-    if (!dryRun) {
-      const confirmed = confirm(
-        `⚠️ CONFIRMATION\n\nVous allez RÉINSTALLER les paquets manquants depuis le snapshot ${timestamp}.\n\nCette action modifiera le système. Continuer ?`
-      );
-      if (!confirmed) return;
-    }
-
-    showToast(`Lancement de ${action} pour ${timestamp}…`, "info");
+  async function simulateRestore(timestamp) {
+    const restoreButtons = document.querySelectorAll(".btn-restore");
+    restoreButtons.forEach((b) => { b.disabled = true; });
+    showToast(`Simulation de restauration pour ${timestamp}…`, "info");
     try {
       const data = await apiFetch("/api/restore", {
         method: "POST",
-        body: JSON.stringify({ snapshot: timestamp, dry_run: dryRun }),
+        body: JSON.stringify({ snapshot: timestamp, dry_run: true }),
       });
 
-      if (data.status === "DRY_RUN_OK") {
-        showToast(`Simulation OK : ${data.count} paquet(s) seraient réinstallés`, "success");
-        alert(`Simulation de restauration\n\n${data.reason}\n\nPaquets à réinstaller (${data.count}) :\n${(data.packages || []).slice(0, 30).join("\n")}${(data.packages || []).length > 30 ? "\n... et " + (data.packages.length - 30) + " autres" : ""}`);
-      } else if (data.status === "RESTORED") {
-        showToast(`Restauration terminée : ${data.count} paquet(s) réinstallé(s)`, "success");
-      } else if (data.status === "BLOCKED") {
-        showToast(`BLOQUÉ : ${data.reason}`, "error");
+      if (data.status === "DRY_RUN_OK" && data.plan_token) {
+        showToast(`Simulation OK : ${data.count} paquet(s) à réinstaller`, "success");
+        openRestoreModal(data, timestamp);
+      } else if (data.status === "NOTHING_TO_DO") {
+        showToast(data.reason || "Aucun paquet à réinstaller", "info");
       } else {
-        showToast(`Erreur : ${data.reason || data.status}`, "error");
+        showToast(`${data.status} : ${data.reason || "Simulation impossible."}`, "error");
       }
     } catch {
-      // Toast d'erreur déjà affiché
+      // Toast déjà affiché
+    } finally {
+      restoreButtons.forEach((b) => { b.disabled = false; });
+    }
+  }
+
+  async function confirmRestoreExecute() {
+    const token = state.restorePlanToken;
+    const ts = state.restoreSnapshotTs;
+    closeRestoreModal();
+    if (!token) return;
+    showToast(`Restauration privilégiée en cours (${ts})…`, "info");
+    try {
+      const started = await apiFetch("/api/restore", {
+        method: "POST",
+        body: JSON.stringify({
+          snapshot: ts,
+          dry_run: false,
+          plan_token: token,
+          confirm_irreversible: true,
+        }),
+      });
+      const finished = await pollJob(started.job_id);
+      const rep = finished.report || {};
+      if (finished.status === "OK") {
+        showToast(`Restauration terminée : ${rep.count || 0} paquet(s) réinstallé(s)`, "success");
+        loadSnapshots();
+      } else {
+        showToast(
+          (finished.error && finished.error.message) || rep.reason || "Échec de restauration.",
+          "error"
+        );
+      }
+    } catch {
+      // Toast déjà affiché
     }
   }
 
@@ -567,6 +786,8 @@
   document.querySelectorAll(".nav button").forEach((b) =>
     b.addEventListener("click", () => switchTab(b.dataset.tab))
   );
+  document.getElementById("auth-form").addEventListener("submit", handleLogin);
+  document.getElementById("btn-logout").addEventListener("click", handleLogout);
   document.getElementById("btn-scan").addEventListener("click", runScan);
   document.getElementById("btn-quick-dryrun").addEventListener("click", () => runApply(true));
   document.getElementById("btn-run-dryrun").addEventListener("click", () => runApply(true));
@@ -580,13 +801,21 @@
     runApply(false);
   });
 
+  document.getElementById("btn-restore-cancel").addEventListener("click", closeRestoreModal);
+  document.getElementById("restore-confirm-check").addEventListener("change", (ev) => {
+    document.getElementById("btn-restore-confirm").disabled = !ev.target.checked;
+  });
+  document.getElementById("btn-restore-confirm").addEventListener("click", confirmRestoreExecute);
+
   document.getElementById("btn-select-safe").addEventListener("click", () => {
     state.selected = new Set(state.rules.filter((r) => r.risk === "SÛR").map((r) => r.id));
+    invalidateApplyToken();
     renderRules();
     showToast(`${state.selected.size} règle(s) SÛR cochée(s)`, "info");
   });
   document.getElementById("btn-clear-rules").addEventListener("click", () => {
     state.selected.clear();
+    invalidateApplyToken();
     renderRules();
   });
   document.getElementById("rules-search").addEventListener("input", (ev) => {
@@ -594,13 +823,8 @@
     renderRules();
   });
 
-  document.getElementById("yaml-editor").addEventListener("input", updateYamlLineCount);
   document.getElementById("btn-reload-yaml").addEventListener("click", loadRawYaml);
-  document.getElementById("btn-save-yaml").addEventListener("click", saveRawYaml);
   document.getElementById("btn-refresh-snapshots").addEventListener("click", loadSnapshots);
 
-  loadDashboard();
-  loadRules();
-  loadMetaPackages();
-  loadSnapshots();
+  checkAuthStatus();
 })();

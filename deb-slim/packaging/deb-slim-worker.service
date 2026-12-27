@@ -1,0 +1,58 @@
+[Unit]
+Description=deb-slim privileged maintenance worker (Unix IPC only)
+Documentation=file:///usr/share/doc/deb-slim/L1_2_IPC_PROTOCOL.md
+Requires=deb-slim-worker.socket
+After=deb-slim-worker.socket local-fs.target
+ConditionPathExists=/etc/deb-slim/rules.yaml
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/usr/lib/deb-slim
+Environment=PYTHONPATH=/usr/lib/deb-slim
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=LC_ALL=C
+Environment=DEBIAN_FRONTEND=noninteractive
+ExecStart=/usr/bin/python3 -m deb_slim.worker --strict-paths
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=60
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=deb-slim-worker
+
+# Cloisonnement réaliste compatible apt / dpkg / update-grub / initramfs
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectSystem=no
+ProtectHome=no
+PrivateDevices=no
+NoNewPrivileges=no
+RestrictSUIDSGID=no
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAP_KILL CAP_SETGID CAP_SETUID CAP_SETPCAP CAP_SYS_CHROOT CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+UMask=0022
+
+# Limites de ressources
+MemoryMax=1G
+TasksMax=256
+LimitNOFILE=4096
+
+# Répertoire d'état runtime partagé avec le socket systemd
+RuntimeDirectory=deb-slim
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+StateDirectory=deb-slim
+StateDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target

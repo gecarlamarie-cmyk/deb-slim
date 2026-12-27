@@ -188,6 +188,39 @@ class TestGnomeMinimal(unittest.TestCase):
         self.assertFalse(result["safe"])
         self.assertTrue(result["blocked"])
 
+    def test_simulate_gnome_minimal_fails_closed_on_apt_error(self) -> None:
+        """Un code retour APT non nul bloque la simulation gnome_minimal."""
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(
+                returncode=100,
+                stdout="",
+                stderr="E: Unable to correct problems",
+            )
+            result = simulate_gnome_minimal(
+                meta_packages=["gnome"],
+                preserve_always=["gnome-shell"],
+            )
+
+        self.assertFalse(result["safe"])
+        self.assertTrue(result["blocked"])
+
+    def test_simulate_gnome_minimal_blocks_purg_gnome_shell(self) -> None:
+        """Détecte et bloque également une ligne Purg sur un paquet préservé."""
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(
+                returncode=0,
+                stdout="Remv gnome\nPurg gnome-shell\n",
+                stderr="",
+            )
+            result = simulate_gnome_minimal(
+                meta_packages=["gnome"],
+                preserve_always=["gnome-shell"],
+            )
+
+        self.assertFalse(result["safe"])
+        self.assertTrue(result["blocked"])
+        self.assertIn("gnome-shell", result["conflicts"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,16 @@
+[Unit]
+Description=deb-slim privileged worker Unix socket
+Documentation=file:///usr/share/doc/deb-slim/L1_2_IPC_PROTOCOL.md
+PartOf=deb-slim-worker.service
+
+[Socket]
+ListenStream=/run/deb-slim/worker.sock
+SocketUser=root
+SocketGroup=deb-slim-ipc
+SocketMode=0660
+DirectoryMode=0750
+RemoveOnStop=true
+Backlog=8
+
+[Install]
+WantedBy=sockets.target

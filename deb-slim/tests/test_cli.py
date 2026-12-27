@@ -77,6 +77,62 @@ class TestCli(unittest.TestCase):
             code = cli.main(["apply", "--execute", "--all-safe"])
         self.assertEqual(code, 2)
 
+    def test_restore_apply_refuses_non_trixie_os(self) -> None:
+        with patch(
+            "deb_slim.cli.assert_debian_trixie",
+            side_effect=UnsupportedOSError("Debian 12 refusé"),
+        ):
+            code = cli.main(["restore", "--apply"])
+        self.assertEqual(code, 2)
+
+    def test_apply_returns_nonzero_on_executor_errors(self) -> None:
+        fake_rules = [
+            RuleItem(
+                id="cache-uv",
+                category="caches_users",
+                action="dir",
+                target="/home/*/.cache/uv",
+                safe=True,
+                description="uv cache",
+                reclaim_estimate="10 MB",
+                risk=RISK_SAFE,
+            )
+        ]
+        fake_report = {
+            "mode": "APPLY",
+            "status": "ERROR",
+            "removed_count": 0,
+            "skipped_count": 0,
+            "error_count": 1,
+            "error": "Échec snapshot",
+            "reclaimed_human": "0 B",
+            "items": [],
+        }
+        with (
+            patch("deb_slim.cli.assert_debian_trixie", return_value="13.0"),
+            patch("deb_slim.cli.load_rules_config", return_value={}),
+            patch("deb_slim.cli.build_rules_list", return_value=fake_rules),
+            patch("deb_slim.cli.run_rules", return_value=fake_report),
+        ):
+            code = cli.main(["apply", "--execute", "--rule", "cache-uv"])
+        self.assertEqual(code, 1)
+
+    def test_status_queries_meta_packages_with_versions_once(self) -> None:
+        buf = io.StringIO()
+        with (
+            patch("deb_slim.cli.load_rules_config", return_value={}),
+            patch(
+                "deb_slim.cli.detect_meta_packages_with_versions",
+                return_value=[{"name": "gnome", "version": "1:48"}],
+            ) as mock_meta,
+            patch("deb_slim.cli.get_latest_snapshot", return_value=None),
+            redirect_stdout(buf),
+        ):
+            code = cli.main(["status"])
+        self.assertEqual(code, 0)
+        mock_meta.assert_called_once()
+        self.assertIn("gnome", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

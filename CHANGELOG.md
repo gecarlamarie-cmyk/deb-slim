@@ -3,6 +3,21 @@
 Toutes les modifications notables de **deb-slim** sont consignées dans ce fichier.
 Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et [Semantic Versioning](https://semver.org/lang/fr/).
 
+## [Unreleased]
+
+### Corrigé (L0.2 — Fiabilisation)
+- **Cohérence de version et packaging (`1.1.0`)** : synchronisation de `deb-slim/packaging/DEBIAN/control`, `build_deb.sh`, `deb-slim/install.sh`, `test_integration.sh`, `server.ts`, `Sidebar.tsx` et `DeliverablesView.tsx` avec `deb_slim/version.py`.
+- **Snapshots dpkg (`deb_slim/snapshot.py`)** : échec explicite (`RuntimeError`) si `dpkg-query` échoue/est vide ou si `apt-mark showmanual` échoue ; écritures atomiques (`fsync` + `chmod 0640` + `os.replace`) avec nettoyage des fichiers partiels ; suffixe unique sur collision dans la même seconde ; validation stricte des timestamps dans `list_snapshots()` / `rotate_snapshots()` ; détection des fichiers `packages-*.tsv` vides.
+- **Exécuteur & simulations (`deb_slim/executor.py`, `deb_slim/rules_engine.py`)** : abandon bloquant de l’application réelle si le snapshot préalable échoue ; `DEBIAN_FRONTEND=noninteractive` et options dpkg non interactives ; contrôle des codes retour APT/noyaux/commandes système avec comptage `error_count` et statut global (`OK` / `PARTIAL_ERROR` / `ERROR`) ; analyse des lignes `Purg ` en plus de `Remv ` ; correspondance exacte du noyau courant (`uname -r`) ; blocage des règles fichiers/dossiers dont toutes les correspondances sont protégées ; refus des règles desktop ou commandes système inconnues.
+- **Restauration (`deb_slim/restore.py`)** : `RuntimeError` si `dpkg-query` échoue/est vide pendant le diff ; rejet des snapshots expirés (`EXPIRED`, sauf `allow_expired=True`) et des TSV vides (`INVALID_SNAPSHOT`) ; contrôle du code retour de `apt-get install --simulate` et de `Purg ` ; avertissement journalisé en cas de repli sur `DEFAULT_PROTECTED_PACKAGES`.
+- **Raccourcis `.desktop` (`deb_slim/desktop_fixer.py`)** : validation de `target_name` contre les traversées de répertoires et détection en deux passes des collisions de renommage (`CONFLIT`) sans écrasement partiel.
+- **Cohérence CLI / API / Scanner / UI** : garde OS Debian 13 appliquée à `restore --apply` et `POST /api/restore` (`dry_run=False`) et `POST /api/apply` (`dry_run=False`) ; code de sortie CLI `1` sur erreurs d’exécution ; appels bloquants exécutés via `asyncio.to_thread` ; préservation des permissions de `rules.yaml` dans `atomic_write_rules()` ; suppression d’appels redondants à `dpkg-query` ; répertoire snapshots dynamique dans `/api/snapshots` ; tolérance aux `PermissionError` dans `top_home_directories()` ; gestion d’erreurs et échappement HTML renforcés dans `static/app.js`.
+- **Tests de non-régression** : suite portée de 72 à **104 tests** sur 11 fichiers.
+
+### Modifié
+- **Dashboard** : statuts **PROTÉGÉ / NETTOYABLE / NEUTRE** avec raisons et consignes d’action, légende responsive et résumé des volumes; les cibles réellement présentes déterminent le récupérable et les chemins imbriqués ne gonflent pas le total.
+- **Documentation** : alignement de `README.md`, `CONTEXT.md`, `deb-slim/README.md`, `CONTRIBUTING.md` et documentation explicite des limites de restauration `v1.1.x` (`manual-*.txt` non réappliqué, versions non épinglées, fichiers personnels exclus, dépôts APT requis).
+
 ## [1.1.0] — 2026-12-24
 
 ### Ajouté
@@ -35,11 +50,6 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et [Sema
 - `app/main.py` : nouvelles routes `/api/meta-packages`, `/api/snapshots`, `/api/restore`.
 - `templates/index.html` : bandeau warning rouge pour méta-paquets détectés, nouvel onglet « Snapshots ».
 - `packaging/DEBIAN/postinst` : création de `/var/backups/deb-slim/` avec permissions `root:adm` / `0750`.
-
-## [Unreleased]
-
-### Modifié
-- **Dashboard** : statuts **PROTÉGÉ / NETTOYABLE / NEUTRE** avec raisons et consignes d’action, légende responsive et résumé des volumes; les cibles réellement présentes déterminent le récupérable et les chemins imbriqués ne gonflent pas le total.
 
 ## [1.0.0] — 2026-12-22
 

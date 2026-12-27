@@ -213,23 +213,37 @@ def top_home_directories(
         results: list[dict[str, Any]] = []
     else:
         candidates: list[Path] = []
-        for user_dir in sorted(base.iterdir()):
+        try:
+            user_dirs = sorted(base.iterdir())
+        except OSError:
+            user_dirs = []
+        for user_dir in user_dirs:
             if not user_dir.is_dir() or user_dir.is_symlink():
                 continue
-            for sub in user_dir.iterdir():
-                if sub.is_dir() and not sub.is_symlink():
-                    candidates.append(sub)
-            if (user_dir / ".cache").is_dir():
-                for cache_sub in (user_dir / ".cache").iterdir():
-                    if cache_sub.is_dir() and not cache_sub.is_symlink():
-                        candidates.append(cache_sub)
+            try:
+                for sub in user_dir.iterdir():
+                    if sub.is_dir() and not sub.is_symlink():
+                        candidates.append(sub)
+            except OSError:
+                continue
+            cache_dir = user_dir / ".cache"
+            if cache_dir.is_dir():
+                try:
+                    for cache_sub in cache_dir.iterdir():
+                        if cache_sub.is_dir() and not cache_sub.is_symlink():
+                            candidates.append(cache_sub)
+                except OSError:
+                    continue
 
         results = []
         with ThreadPoolExecutor(max_workers=4) as pool:
             future_map = {pool.submit(_compute_dir_size_fast, path): path for path in candidates}
             for future in as_completed(future_map):
                 path = future_map[future]
-                dsize, asize, count = future.result()
+                try:
+                    dsize, asize, count = future.result()
+                except OSError:
+                    continue
                 results.append(
                     {
                         "path": str(path),

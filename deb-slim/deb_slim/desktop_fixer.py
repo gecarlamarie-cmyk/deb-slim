@@ -84,7 +84,20 @@ def fix_vibe_desktop_files(cfg: dict[str, Any], dry_run: bool = True) -> dict[st
         "/usr/share/applications/*[Vv]ibe*.desktop.desktop",
         "/usr/share/applications/*[Vv]ibe* *.desktop",
     ]
-    target_name = str(cfg.get("target_name") or "ai.mistral.lechat.desktop")
+    target_name = str(cfg.get("target_name") or "ai.mistral.lechat.desktop").strip()
+    if (
+        not target_name
+        or "/" in target_name
+        or "\\" in target_name
+        or ".." in target_name
+        or Path(target_name).name != target_name
+    ):
+        return {
+            "id": "desktop-vibe-fix",
+            "status": "ERREUR",
+            "detail": f"Nom de fichier cible invalide : '{target_name}'.",
+        }
+
     matched: list[Path] = []
     for pattern in patterns:
         for hit in glob.glob(str(pattern)):
@@ -100,20 +113,49 @@ def fix_vibe_desktop_files(cfg: dict[str, Any], dry_run: bool = True) -> dict[st
         }
 
     actions: list[str] = []
+    conflicts: list[str] = []
+    errors: list[str] = []
+    normalized_target = target_name.lower().replace(" ", "-")
+
+    planned: list[tuple[Path, Path]] = []
+    dest_counts: dict[Path, int] = {}
     for src in matched:
-        dest = src.parent / target_name.lower().replace(" ", "-")
+        dest = src.parent / normalized_target
         if src == dest:
+            continue
+        planned.append((src, dest))
+        dest_counts[dest] = dest_counts.get(dest, 0) + 1
+
+    for src, dest in planned:
+        if dest_counts[dest] > 1:
+            conflicts.append(
+                f"Collision ignorée : {src.name} → {dest.name} (plusieurs sources vers la même cible)"
+            )
+            continue
+        if dest.exists() and dest != src:
+            conflicts.append(f"Collision ignorée : {src.name} → {dest.name} (cible déjà présente)")
             continue
         if dry_run:
             actions.append(f"Renommerait {src.name} → {dest.name}")
         else:
-            src.rename(dest)
-            dest.chmod(0o644)
-            ok, msg = validate_desktop_file(dest)
-            actions.append(f"Renommé {src.name} → {dest.name} ({'OK' if ok else msg})")
+            try:
+                src.rename(dest)
+                dest.chmod(0o644)
+                ok, msg = validate_desktop_file(dest)
+                actions.append(f"Renommé {src.name} → {dest.name} ({'OK' if ok else msg})")
+            except OSError as exc:
+                errors.append(f"Échec renommage {src.name} → {dest.name} : {exc}")
+
+    details = actions + conflicts + errors
+    if errors:
+        status = "ERREUR"
+    elif conflicts:
+        status = "CONFLIT"
+    else:
+        status = "SIMULÉ" if dry_run else "APPLIQUÉ"
 
     return {
         "id": "desktop-vibe-fix",
-        "status": "SIMULÉ" if dry_run else "APPLIQUÉ",
-        "detail": "; ".join(actions) if actions else "Aucune modification requise.",
+        "status": status,
+        "detail": "; ".join(details) if details else "Aucune modification requise.",
     }

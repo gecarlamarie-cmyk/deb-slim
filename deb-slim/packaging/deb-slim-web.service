@@ -1,0 +1,74 @@
+[Unit]
+Description=deb-slim unprivileged web interface (FastAPI)
+Documentation=file:///usr/share/doc/deb-slim/L1_2_IPC_PROTOCOL.md
+After=network.target deb-slim-worker.socket
+Wants=deb-slim-worker.socket
+ConditionPathExists=/etc/deb-slim/rules.yaml
+
+[Service]
+Type=simple
+User=deb-slim-web
+Group=deb-slim-ipc
+SupplementaryGroups=
+WorkingDirectory=/usr/lib/deb-slim
+Environment=PYTHONPATH=/usr/lib/deb-slim
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=DEB_SLIM_HOST=127.0.0.1
+Environment=DEB_SLIM_PORT=8000
+Environment=DEB_SLIM_WORKER_SOCKET=/run/deb-slim/worker.sock
+Environment=DEB_SLIM_AUTH_HASH_FILE=/etc/deb-slim/web-auth.hash
+ExecStart=/usr/bin/python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+RuntimeDirectory=deb-slim-web
+RuntimeDirectoryMode=0700
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=deb-slim-web
+
+# Cloisonnement strict : aucun privilège root ni écriture système
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# Vérifier la compatibilité SO_PEERCRED (UID transmis au worker) sur Debian 13 avant activation stricte.
+PrivateUsers=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+
+ReadOnlyPaths=/etc/deb-slim /usr/lib/deb-slim /usr/share/deb-slim
+InaccessiblePaths=/var/backups/deb-slim /var/log/deb-slim-audit.jsonl /root /boot /etc/shadow /etc/ssh
+
+# Réseau limité strictement au loopback et au socket Unix IPC
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @module @raw-io @swap @reboot @debug
+UMask=0077
+
+# Limites de ressources
+MemoryMax=512M
+TasksMax=64
+LimitNOFILE=1024
+
+[Install]
+WantedBy=multi-user.target

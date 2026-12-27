@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl disable --now deb-slim-web.service 2>/dev/null || true
+    systemctl disable --now deb-slim-worker.service 2>/dev/null || true
+    systemctl disable --now deb-slim-worker.socket 2>/dev/null || true
+    systemctl disable --now deb-slim.service 2>/dev/null || true
+  fi
+fi
+
+exit 0
