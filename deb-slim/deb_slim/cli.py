@@ -25,7 +25,7 @@ from deb_slim.meta_detector import (
     is_gnome_meta_present,
 )
 from deb_slim.os_check import UnsupportedOSError, assert_debian_trixie
-from deb_slim.restore import restore_from_snapshot
+from deb_slim.restore import analyze_snapshot, restore_from_snapshot, run_controlled_restore
 from deb_slim.rules_engine import (
     DEFAULT_PROFILE,
     DEFAULT_PROTECTED_PACKAGES,
@@ -35,7 +35,12 @@ from deb_slim.rules_engine import (
     load_rules_config,
     normalize_profile,
 )
-from deb_slim.snapshot import get_latest_snapshot, list_snapshots
+from deb_slim.snapshot import (
+    create_snapshot,
+    get_latest_snapshot,
+    list_snapshots,
+    verify_snapshot,
+)
 from deb_slim.version import VERSION, format_version_banner, resolve_rules_path, rules_checksum
 from scanner.disk_scanner import format_bytes, get_disk_usage, scan_directory
 
@@ -150,8 +155,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_snapshots(args: argparse.Namespace) -> int:
-    """Liste tous les snapshots disponibles."""
-    snapshots = list_snapshots()
+    """Liste tous les snapshots disponibles (avec statut et intégrité)."""
+    snap_dir = getattr(args, "snapshot_dir", None)
+    include_invalid = bool(getattr(args, "all", True))
+    snapshots = list_snapshots(snapshot_dir=snap_dir, include_invalid=include_invalid)
+    if getattr(args, "json", False):
+        print(json.dumps({"snapshots": snapshots, "count": len(snapshots)}, indent=2, ensure_ascii=False))
+        return 0
+
     if not snapshots:
         print("Aucun snapshot disponible.")
         print("Les snapshots sont créés automatiquement avant chaque application réelle.")
@@ -159,27 +170,222 @@ def _cmd_snapshots(args: argparse.Namespace) -> int:
 
     print(f"Snapshots disponibles ({len(snapshots)}) :")
     print()
-    print(f"{'Timestamp':<22} {'Version':<10} {'Âge':<8} {'Badge':<10} Règles appliquées")
-    print("-" * 80)
+    print(f"{'Identifiant':<27} {'Schéma':<11} {'Statut':<12} {'Âge':<6} {'Épinglé':<8} Règles appliquées")
+    print("-" * 92)
     for snap in snapshots:
-        badge_emoji = {"recent": "🟢", "old": "🟡", "expired": "🔴"}.get(snap["badge"], "⚪")
+        sid = snap.get("snapshot_id") or snap["timestamp"]
+        schema = str(snap.get("schema_version", "unknown"))
+        status = str(snap.get("status", snap.get("badge", "?")))
+        pinned = "oui" if snap.get("pinned") else "non"
         rules_str = ", ".join(snap.get("rules_applied", [])) or "—"
-        if len(rules_str) > 40:
-            rules_str = rules_str[:37] + "..."
-        print(f"{snap['timestamp']:<22} {snap['deb_slim_version']:<10} "
-              f"{snap['age_days']:>3}j  {badge_emoji} {snap['badge']:<8} {rules_str}")
+        if len(rules_str) > 30:
+            rules_str = rules_str[:27] + "..."
+        print(
+            f"{sid:<27} {schema:<11} {status:<12} "
+            f"{snap['age_days']:>3}j  {pinned:<8} {rules_str}"
+        )
     return 0
 
 
+def _cmd_snapshot(args: argparse.Namespace) -> int:
+    """Gère les opérations snapshot v2 (`create`, `list`, `verify`)."""
+    action = getattr(args, "snapshot_action", None)
+    snap_dir = getattr(args, "snapshot_dir", None)
+
+    if action == "create":
+        try:
+            manifest_path = create_snapshot(
+                snapshot_dir=snap_dir,
+                rules_path=args.rules,
+                config_paths=args.config or None,
+                trigger_type="manual",
+                reason=args.reason or "Création manuelle via CLI",
+            )
+            snap_id = manifest_path.parent.name
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            if args.json:
+                print(json.dumps({"status": "ERROR", "error": str(exc)}, indent=2, ensure_ascii=False))
+            else:
+                print(f"ERREUR : Échec de création du snapshot : {exc}", file=sys.stderr)
+            return 1
+
+        summary = manifest.get("summary") or {}
+        if args.json:
+            print(json.dumps({
+                "status": "OK",
+                "snapshot_id": snap_id,
+                "schema_version": manifest.get("schema_version"),
+                "manifest_path": str(manifest_path),
+                "full_system_restore_capable": False,
+                "summary": summary,
+            }, indent=2, ensure_ascii=False))
+        else:
+            print(f"Snapshot v{manifest.get('schema_version')} créé : {snap_id}")
+            print(f"Manifeste : {manifest_path}")
+            print(
+                f"Paquets : {summary.get('packages_installed_count', 0)} installés | "
+                f"{summary.get('packages_manual_count', 0)} manuels | "
+                f"{summary.get('packages_hold_count', 0)} retenus | "
+                f"Sources APT : {summary.get('apt_sources_count', 0)} | "
+                f"Configs : {summary.get('selected_configs_count', 0)}"
+            )
+            print("Avertissement : un snapshot dpkg ne permet pas une restauration intégrale du système.")
+            for warn in summary.get("warnings") or []:
+                print(f"  ! {warn}")
+        return 0
+
+    if action == "list":
+        return _cmd_snapshots(args)
+
+    if action == "verify":
+        target_id = args.snapshot_id
+        if not target_id:
+            all_snaps = list_snapshots(snapshot_dir=snap_dir, include_invalid=True)
+            if not all_snaps:
+                if args.json:
+                    print(json.dumps({"valid": False, "status": "NOT_FOUND", "errors": ["Aucun snapshot disponible."]}, indent=2, ensure_ascii=False))
+                else:
+                    print("Aucun snapshot disponible à vérifier.", file=sys.stderr)
+                return 1
+            target_id = all_snaps[0]["snapshot_id"]
+
+        report = verify_snapshot(target_id, snapshot_dir=snap_dir, strict=bool(args.strict))
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            state = "VALIDE" if report["valid"] else "INVALIDE"
+            print(f"Snapshot : {report['snapshot_id']} (schéma {report.get('schema_version') or '?'})")
+            print(f"Résultat : {state} — statut={report['status']} | intégrité={report['integrity_status']}")
+            print(f"Fichiers vérifiés : {report.get('checked_files', 0)}")
+            for err in report.get("errors") or []:
+                print(f"  ERREUR : {err}")
+            for warn in report.get("warnings") or []:
+                print(f"  AVERT. : {warn}")
+        return 0 if report["valid"] else 1
+
+    print("Sous-commande snapshot attendue : create, list ou verify.", file=sys.stderr)
+    return 2
+
+
+def _print_restore_plan_summary(result: dict) -> None:
+    print(f"Snapshot : {result.get('snapshot_id') or '?'} (schéma {result.get('schema_version') or '?'}, intégrité : {result.get('integrity_status') or 'n/a'})")
+    print(f"Statut : {result.get('status')} — {result.get('reason')}")
+    print("Note : un snapshot dpkg ne permet pas une restauration intégrale du système.")
+    phases = result.get("phases") or {}
+    diff = phases.get("diff") or {}
+    if diff and "packages" in diff:
+        pkgs = diff["packages"]
+        print(
+            f"\nPaquets : {len(pkgs['missing_to_reinstall'])} à réinstaller | "
+            f"{len(pkgs['missing_protected_excluded'])} protégé(s) exclu(s) | "
+            f"{len(pkgs['version_differences'])} écart(s) de version | "
+            f"{len(pkgs['added_since_snapshot'])} ajouté(s) depuis snapshot"
+        )
+        m_diff = diff.get("manual") or {}
+        a_diff = diff.get("auto") or {}
+        apt_diff = diff.get("apt_repositories") or {}
+        c_diff = diff.get("configs") or {}
+        print(f"Sélections manual : {m_diff.get('status')} | auto : {a_diff.get('status')}")
+        print(
+            f"Dépôts APT : {apt_diff.get('status')} "
+            f"(manquants={len(apt_diff.get('missing_sources') or [])}, "
+            f"modifiés={len(apt_diff.get('modified_sources') or [])})"
+        )
+        print(
+            f"Configurations sauvegardées : {c_diff.get('status')} "
+            f"(manquantes={len(c_diff.get('missing_to_restore') or [])}, "
+            f"modifiées={len(c_diff.get('modified_to_restore') or [])}, "
+            f"non restaurables={len(c_diff.get('unrestorable') or [])})"
+        )
+    unrest = result.get("unrestorable_items") or []
+    if unrest:
+        print(f"\nÉléments impossibles à restaurer automatiquement ({len(unrest)}) :")
+        for item in unrest[:10]:
+            print(f"  - {item.get('element')} : {item.get('reason')}")
+    for warn in result.get("warnings") or []:
+        print(f"  AVERT. : {warn}")
+
+
 def _cmd_restore(args: argparse.Namespace) -> int:
-    """Restaure le système à partir d'un snapshot."""
+    """Restaure partiellement les paquets/configs via le parcours contrôlé en 4 phases."""
+    action = getattr(args, "restore_action", None)
+    snap_dir = getattr(args, "snapshot_dir", None)
+    timestamp = getattr(args, "snapshot", None)
+    allow_expired = bool(getattr(args, "allow_expired", False))
+    restore_configs = bool(getattr(args, "restore_configs", False))
+    backup_dir = getattr(args, "backup_dir", None)
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "verify":
+        analysis = analyze_snapshot(
+            timestamp=timestamp,
+            snapshot_dir=snap_dir,
+            allow_expired=allow_expired,
+        )
+        if as_json:
+            payload = {k: v for k, v in analysis.items() if k not in ("packages", "manual", "auto", "holds")}
+            payload["packages_count"] = len(analysis.get("packages") or {})
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            state = "OK" if analysis["ok"] else "REFUSÉ"
+            print(f"Vérification snapshot ({state}) : {analysis.get('snapshot_id') or '?'}")
+            print(f"Statut : {analysis['status']} — {analysis['reason']}")
+            print(f"Intégrité : {analysis.get('integrity_status') or 'n/a'} | Schéma : {analysis.get('schema_version') or '?'}")
+            print("Note : un snapshot dpkg ne permet pas une restauration intégrale du système.")
+            for warn in analysis.get("warnings") or []:
+                print(f"  AVERT. : {warn}")
+        return 0 if analysis["ok"] else 1
+
+    if action == "plan":
+        result = run_controlled_restore(
+            timestamp=timestamp,
+            snapshot_dir=snap_dir,
+            dry_run=True,
+            confirm=False,
+            rules_path=args.rules,
+            allow_expired=allow_expired,
+            check_versions=True,
+            restore_configs=restore_configs,
+            backup_dir=backup_dir,
+        )
+        if as_json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            print("=== Plan de restauration contrôlée deb-slim (SIMULATION) ===")
+            _print_restore_plan_summary(result)
+        return 0 if result["status"] in ("DRY_RUN_OK", "NOTHING_TO_DO") else 1
+
+    if action == "apply":
+        confirmed = bool(getattr(args, "confirm", False))
+        # Simulation par défaut tant que --confirm n'est pas fourni explicitement.
+        dry_run = not confirmed
+        result = run_controlled_restore(
+            timestamp=timestamp,
+            snapshot_dir=snap_dir,
+            dry_run=dry_run,
+            confirm=confirmed,
+            rules_path=args.rules,
+            allow_expired=allow_expired,
+            check_versions=True,
+            restore_configs=restore_configs,
+            backup_dir=backup_dir,
+        )
+        if as_json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            mode_label = "SIMULATION (ajoutez --confirm pour appliquer)" if dry_run else "EXÉCUTION CONFIRMÉE"
+            print(f"=== Restauration contrôlée deb-slim — {mode_label} ===")
+            _print_restore_plan_summary(result)
+        return 0 if result["status"] in ("DRY_RUN_OK", "RESTORED", "NOTHING_TO_DO") else 1
+
     if args.list:
         return _cmd_snapshots(args)
 
-    timestamp = args.snapshot
     dry_run = not args.apply  # Par défaut dry-run, --apply pour exécuter
 
-    print("=== Restauration deb-slim ===")
+    print("=== Restauration partielle de paquets deb-slim ===")
+    print("Note : un snapshot dpkg ne permet pas une restauration intégrale du système.")
     if timestamp:
         print(f"Snapshot cible : {timestamp}")
     else:
@@ -202,7 +408,8 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     print(f"Raison : {result['reason']}")
     if result.get("snapshot_timestamp"):
         print(f"Snapshot : {result['snapshot_timestamp']} "
-              f"(deb-slim {result.get('snapshot_version', 'unknown')})")
+              f"(deb-slim {result.get('snapshot_version', 'unknown')}, "
+              f"intégrité : {result.get('integrity_status', 'n/a')})")
     if result["packages"]:
         print(f"\nPaquets ({result['count']}) :")
         for pkg in result["packages"][:20]:
@@ -210,7 +417,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         if len(result["packages"]) > 20:
             print(f"  ... et {len(result['packages']) - 20} autres")
     if not dry_run and result["status"] == "RESTORED":
-        print("\n✅ Restauration terminée avec succès.")
+        print("\n✅ Réinstallation des paquets terminée avec succès.")
     elif dry_run and result["status"] == "DRY_RUN_OK":
         print("\nℹ️  Simulation terminée. Utilisez --apply pour exécuter la restauration.")
     return 0 if result["status"] in ("DRY_RUN_OK", "RESTORED", "NOTHING_TO_DO") else 1
@@ -477,14 +684,59 @@ def main(argv: list[str] | None = None) -> int:
     status_p.set_defaults(func=_cmd_status)
 
     snapshots_p = sub.add_parser("snapshots", help="Lister les snapshots disponibles")
+    snapshots_p.add_argument("--json", action="store_true", help="Sortie JSON")
     snapshots_p.set_defaults(func=_cmd_snapshots)
 
-    restore_p = sub.add_parser("restore", help="Restaurer le système depuis un snapshot")
+    snap_p = sub.add_parser("snapshot", help="Gérer les snapshots v2 (create, list, verify)")
+    snap_sub = snap_p.add_subparsers(dest="snapshot_action")
+
+    snap_create_p = snap_sub.add_parser("create", help="Créer un snapshot logique v2.0")
+    snap_create_p.add_argument(
+        "--config",
+        action="append",
+        help="Chemin absolu d'un fichier de configuration à inclure (répétable, secrets refusés)",
+    )
+    snap_create_p.add_argument("--reason", type=str, default="", help="Motif de création")
+    snap_create_p.add_argument("--snapshot-dir", type=Path, default=None, help="Répertoire de snapshots")
+    snap_create_p.add_argument("--json", action="store_true", help="Sortie JSON")
+
+    snap_list_p = snap_sub.add_parser("list", help="Lister les snapshots v2 et legacy v1")
+    snap_list_p.add_argument("--all", action="store_true", default=True, help="Inclure les snapshots invalides")
+    snap_list_p.add_argument("--valid-only", dest="all", action="store_false", help="Masquer les snapshots invalides")
+    snap_list_p.add_argument("--snapshot-dir", type=Path, default=None, help="Répertoire de snapshots")
+    snap_list_p.add_argument("--json", action="store_true", help="Sortie JSON")
+
+    snap_verify_p = snap_sub.add_parser("verify", help="Vérifier l'intégrité SHA-256 d'un snapshot")
+    snap_verify_p.add_argument("snapshot_id", nargs="?", default=None, help="Identifiant du snapshot (défaut: plus récent)")
+    snap_verify_p.add_argument("--strict", action="store_true", help="Considérer les fichiers inattendus comme erreur")
+    snap_verify_p.add_argument("--snapshot-dir", type=Path, default=None, help="Répertoire de snapshots")
+    snap_verify_p.add_argument("--json", action="store_true", help="Sortie JSON")
+    snap_p.set_defaults(func=_cmd_snapshot)
+
+    restore_p = sub.add_parser("restore", help="Restauration contrôlée (plan, verify, apply) — simulation par défaut")
     restore_p.add_argument("--snapshot", type=str, default=None,
-                           help="Timestamp du snapshot (défaut: plus récent)")
+                           help="Identifiant/timestamp du snapshot (défaut: plus récent)")
     restore_p.add_argument("--list", action="store_true", help="Lister les snapshots disponibles")
     restore_p.add_argument("--dry-run", action="store_true", help="Simulation (défaut)")
-    restore_p.add_argument("--apply", action="store_true", help="Exécuter la restauration")
+    restore_p.add_argument("--apply", action="store_true", help="Exécuter la réinstallation")
+    restore_sub = restore_p.add_subparsers(dest="restore_action")
+
+    for sub_name, sub_help in (
+        ("plan", "Phases 1-3 en lecture seule (analyse, diff, simulation APT)"),
+        ("verify", "Phase 1 : vérifier l'intégrité et la lisibilité du snapshot"),
+        ("apply", "Phases 1-4 : simulation par défaut, exécution réelle uniquement avec --confirm"),
+    ):
+        rp = restore_sub.add_parser(sub_name, help=sub_help)
+        rp.add_argument("--snapshot", type=str, default=None, help="Identifiant/timestamp du snapshot")
+        rp.add_argument("--snapshot-dir", type=Path, default=None, help="Répertoire de snapshots")
+        rp.add_argument("--allow-expired", action="store_true", help="Autoriser un snapshot expiré")
+        rp.add_argument("--json", action="store_true", help="Sortie JSON structurée")
+        if sub_name in ("plan", "apply"):
+            rp.add_argument("--restore-configs", action="store_true", help="Inclure les configs sauvegardées (avec sauvegarde préalable)")
+            rp.add_argument("--backup-dir", type=Path, default=None, help="Répertoire de sauvegarde des configs actuelles")
+        if sub_name == "apply":
+            rp.add_argument("--confirm", action="store_true", help="Confirmer explicitement l'exécution réelle")
+
     restore_p.set_defaults(func=_cmd_restore)
 
     diag_p = sub.add_parser(
@@ -549,10 +801,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
 
-    # Contrôle OS strict pour toute opération réelle (apply --execute, restore --apply, recommend --execute)
+    # Contrôle OS strict pour toute opération réelle (apply --execute, restore --apply / apply --confirm, recommend --execute)
     if (
         (args.command == "apply" and args.execute)
-        or (args.command == "restore" and args.apply)
+        or (
+            args.command == "restore"
+            and (
+                args.apply
+                or (getattr(args, "restore_action", None) == "apply" and bool(getattr(args, "confirm", False)))
+            )
+        )
         or (args.command == "recommend" and args.execute)
     ):
         try:

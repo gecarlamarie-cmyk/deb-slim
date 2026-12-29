@@ -87,15 +87,6 @@ def run_rules(
     mode = "DRY-RUN" if dry_run else "APPLY"
     logger.info("Démarrage %s — %d règle(s) sélectionnée(s)", mode, len(selected_ids))
 
-    # Rotation des snapshots anciens au démarrage
-    if not dry_run:
-        try:
-            removed = rotate_snapshots()
-            if removed:
-                logger.info("Rotation snapshots : %d ancien(s) supprimé(s)", len(removed))
-        except Exception as exc:
-            logger.warning("Erreur rotation snapshots : %s", exc)
-
     # Création du snapshot AVANT toute application réelle — échec bloquant
     snapshot_path: str | None = None
     if not dry_run and create_snapshot_before_apply and selected_ids:
@@ -139,6 +130,13 @@ def run_rules(
                     }
                 )
             return report
+        # Rotation post-commit uniquement (jamais avant la sauvegarde réussie)
+        try:
+            removed = rotate_snapshots()
+            if removed:
+                logger.info("Rotation snapshots : %d ancien(s) supprimé(s)", len(removed))
+        except Exception as exc:
+            logger.warning("Erreur rotation snapshots : %s", exc)
 
     items: list[dict[str, Any]] = []
     total_bytes = 0

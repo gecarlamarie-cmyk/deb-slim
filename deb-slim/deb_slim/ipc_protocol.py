@@ -122,7 +122,7 @@ ERR_INTERNAL = "ERR_INTERNAL"
 
 _RULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _DIAG_CHECK_ID_RE = re.compile(r"^([a-z]+)\.[a-z0-9_]{1,64}$")
-_SNAPSHOT_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{6}(?:_[0-9]{1,4})?$")
+_SNAPSHOT_TS_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}_\d{6}(?:_[0-9]{1,4})?|\d{4}-\d{2}-\d{2}T\d{6}Z-[0-9a-f]{8})$")
 _ALLOWED_CHANNELS = frozenset({"web", "cli", "system"})
 _REQUEST_KEYS = frozenset({"schema_version", "request_id", "timestamp", "operation", "params", "actor"})
 _ACTOR_KEYS = frozenset({"channel", "session_ref", "remote_addr"})

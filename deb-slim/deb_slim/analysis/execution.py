@@ -863,17 +863,18 @@ def execute_recommendations(
     ]
 
     try:
-        # Étape 4 : rotation et snapshot dpkg préalable lorsque nécessaire (échec bloquant).
+        # Étape 4 : snapshot dpkg v2 préalable lorsque nécessaire (échec bloquant), puis rotation post-commit.
         if pre_report.snapshot_required:
-            try:
-                rotate_snapshots()
-            except Exception as exc:
-                logger.warning("Erreur rotation snapshots : %s", exc)
             try:
                 enabled_rules_payload = [
                     rule_by_id[rid].to_dict() for rid in ordered_ids if rid in rule_by_id
                 ]
-                meta_path = create_snapshot(enabled_rules=enabled_rules_payload)
+                meta_path = create_snapshot(
+                    enabled_rules=enabled_rules_payload,
+                    trigger_type="pre_apply",
+                    profile=chosen_profile,
+                    pre_execution_digest=pre_report.report_digest,
+                )
                 snapshot_path = str(meta_path)
                 logger.info("Snapshot préalable L3.3 créé : %s", snapshot_path)
             except Exception as exc:
@@ -899,6 +900,10 @@ def execute_recommendations(
                     "verification": None,
                     "error": error_msg,
                 }
+            try:
+                rotate_snapshots()
+            except Exception as exc:
+                logger.warning("Erreur rotation snapshots : %s", exc)
 
         # Étape 5 : exécution règle par règle avec isolation des erreurs et interruptions.
         logger.info(

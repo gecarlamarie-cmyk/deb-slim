@@ -41,15 +41,21 @@ class TestSnapshot(unittest.TestCase):
             meta_path = create_snapshot(snapshot_dir=self.snapshot_dir)
 
         self.assertTrue(meta_path.is_file())
-        timestamp = meta_path.stem.replace("meta-", "")
-        self.assertTrue((self.snapshot_dir / f"packages-{timestamp}.tsv").is_file())
-        self.assertTrue((self.snapshot_dir / f"manual-{timestamp}.txt").is_file())
+        self.assertEqual(meta_path.name, "manifest.json")
+        snap_dir = meta_path.parent
+        self.assertTrue((snap_dir / "packages.tsv").is_file())
+        self.assertTrue((snap_dir / "selections" / "manual.txt").is_file())
+        self.assertTrue((snap_dir / "selections" / "holds.txt").is_file())
+        self.assertTrue((snap_dir / "system" / "kernels.json").is_file())
+        self.assertTrue((snap_dir / "manifest.sha256").is_file())
 
-        # Vérifier le contenu du meta.json
-        data = json.loads(meta_path.read_text())
+        # Vérifier le contenu du manifest.json v2
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["schema_version"], "2.0")
+        self.assertFalse(data["full_system_restore_capable"])
         self.assertIn("timestamp", data)
-        self.assertIn("deb_slim_version", data)
-        self.assertIn("meta_packages_detected", data)
+        self.assertIn("deb_slim", data)
+        self.assertIn("meta_packages_detected", data["system"])
 
     def test_list_snapshots_empty(self) -> None:
         """Liste vide quand aucun snapshot n'existe."""
@@ -105,10 +111,11 @@ class TestSnapshot(unittest.TestCase):
             mock_run.return_value = MagicMock(returncode=1, stdout="")
             meta_path = create_snapshot(snapshot_dir=self.snapshot_dir)
 
-        timestamp = meta_path.stem.replace("meta-", "")
-        found = find_snapshot(timestamp, snapshot_dir=self.snapshot_dir)
+        snap_id = meta_path.parent.name
+        found = find_snapshot(snap_id, snapshot_dir=self.snapshot_dir)
         self.assertIsNotNone(found)
-        self.assertEqual(found["timestamp"], timestamp)
+        self.assertEqual(found["timestamp"], snap_id)
+        self.assertEqual(found["snapshot_id"], snap_id)
 
         not_found = find_snapshot("2020-01-01_000000", snapshot_dir=self.snapshot_dir)
         self.assertIsNone(not_found)
@@ -228,18 +235,17 @@ class TestSnapshot(unittest.TestCase):
             return ""
 
         with (
-            patch("deb_slim.snapshot.datetime") as mock_dt,
+            patch("deb_slim.snapshot._utc_now", return_value=fixed_dt),
             patch("subprocess.check_output", side_effect=mock_check_output),
             patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
         ):
-            mock_dt.now.return_value = fixed_dt
-            mock_dt.strptime.side_effect = datetime.strptime
             meta1 = create_snapshot(snapshot_dir=self.snapshot_dir)
             meta2 = create_snapshot(snapshot_dir=self.snapshot_dir)
 
         self.assertNotEqual(meta1, meta2)
-        self.assertEqual(meta1.name, "meta-2026-12-24_120000.json")
-        self.assertEqual(meta2.name, "meta-2026-12-24_120000_1.json")
+        self.assertTrue(meta1.parent.name.startswith("2026-12-24T120000Z-"))
+        self.assertTrue(meta2.parent.name.startswith("2026-12-24T120000Z-"))
+        self.assertNotEqual(meta1.parent.name, meta2.parent.name)
 
     def test_list_and_rotate_ignore_malformed_or_traversal_timestamp(self) -> None:
         """Un timestamp malformé ou de traversal dans meta-*.json est ignoré."""
