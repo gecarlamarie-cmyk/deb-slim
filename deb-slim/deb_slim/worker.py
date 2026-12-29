@@ -60,6 +60,7 @@ from deb_slim.ipc_protocol import (
     MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES,
     MAX_SCAN_NODES,
+    ADMIN_OPERATIONS,
     MUTATING_OPERATIONS,
     READ_OPERATIONS,
     SCHEMA_VERSION,
@@ -75,8 +76,25 @@ from deb_slim.ipc_protocol import (
     validate_request,
     write_frame,
 )
+from deb_slim.admin_settings import (
+    load_admin_settings,
+    save_admin_settings_patch,
+    settings_constraints,
+)
 from deb_slim.logger import HISTORY_JSONL
-from deb_slim.meta_detector import detect_meta_packages_with_versions, get_blocked_apt_rules
+from deb_slim.maintenance import (
+    AlertManager,
+    MaintenanceEngine,
+    MaintenanceStore,
+    build_maintenance_report,
+    redact_private_text,
+    render_report_html,
+)
+from deb_slim.meta_detector import (
+    GNOME_CRITICAL_PACKAGES,
+    detect_meta_packages_with_versions,
+    get_blocked_apt_rules,
+)
 from deb_slim.os_check import UnsupportedOSError, assert_debian_trixie, is_debian_trixie
 from deb_slim.restore import restore_from_snapshot
 from deb_slim.rules_engine import (
@@ -85,7 +103,14 @@ from deb_slim.rules_engine import (
     get_gnome_minimal_config,
     load_rules_config,
 )
-from deb_slim.snapshot import get_snapshot_dir, list_snapshots
+from deb_slim.snapshot import (
+    compare_snapshots,
+    get_latest_snapshot,
+    get_snapshot_dir,
+    list_snapshots,
+    verify_snapshot,
+)
+from deb_slim.snapshot_providers import probe_all_providers
 from deb_slim.version import VERSION, resolve_rules_path, rules_checksum
 from scanner.disk_scanner import get_disk_usage, scan_directory, top_home_directories
 
@@ -102,6 +127,7 @@ _RATE_LIMITS: dict[str, int] = {
     "read": 60,
     "diagnose": 12,
     "scan": 6,
+    "admin": 10,
     "simulate": 10,
     "execute": 2,
 }
@@ -313,12 +339,16 @@ class DebSlimWorker:
         strict_paths: bool = False,
         rate_limits: dict[str, int] | None = None,
         plan_tokens: PlanTokenManager | None = None,
+        maintenance_state_dir: Path | None = None,
+        admin_settings_path: Path | None = None,
     ) -> None:
         self.socket_path = Path(socket_path)
         self.lock_path = Path(lock_path)
         self.rules_path = Path(rules_path) if rules_path is not None else None
         self.history_path = Path(history_path)
         self.diagnostics_history_path = Path(diagnostics_history_path)
+        self.maintenance_state_dir = Path(maintenance_state_dir) if maintenance_state_dir is not None else None
+        self.admin_settings_path = Path(admin_settings_path) if admin_settings_path is not None else None
         self.allowed_uids = allowed_uids if allowed_uids is not None else resolve_default_allowed_uids()
         self.socket_mode = socket_mode
         self.frame_timeout = frame_timeout
@@ -355,6 +385,8 @@ class DebSlimWorker:
             return "scan"
         if operation in ("diagnostics.run", "diagnostics.category"):
             return "diagnose"
+        if operation in ADMIN_OPERATIONS:
+            return "admin"
         if operation in SIMULATION_OPERATIONS:
             return "simulate"
         if operation in MUTATING_OPERATIONS:
@@ -545,6 +577,124 @@ class DebSlimWorker:
         except IPCError:
             _logger.critical("Échec d'écriture du journal d'audit pour l'événement %s", kwargs.get("operation"))
 
+    def _maintenance_store(self) -> MaintenanceStore:
+        if self.maintenance_state_dir is not None:
+            return MaintenanceStore(state_dir=self.maintenance_state_dir)
+        return MaintenanceStore()
+
+    def _maintenance_engine(self) -> MaintenanceEngine:
+        return MaintenanceEngine(state_dir=self.maintenance_state_dir)
+
+    def _alert_manager(self) -> AlertManager:
+        if self.maintenance_state_dir is not None:
+            return AlertManager(state_dir=self.maintenance_state_dir)
+        return AlertManager()
+
+    @staticmethod
+    def _read_proc_memory() -> dict[str, Any]:
+        mem_path = Path("/proc/meminfo")
+        values_kb: dict[str, int] = {}
+        for line in mem_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split(":", 1)
+            if len(parts) != 2:
+                continue
+            key = parts[0].strip()
+            tokens = parts[1].strip().split()
+            if tokens and tokens[0].isdigit():
+                values_kb[key] = int(tokens[0])
+        total_kb = values_kb.get("MemTotal")
+        avail_kb = values_kb.get("MemAvailable", values_kb.get("MemFree"))
+        if total_kb is None or avail_kb is None or total_kb <= 0:
+            raise ValueError("Champs MemTotal/MemAvailable absents dans /proc/meminfo.")
+        total_b = total_kb * 1024
+        avail_b = max(0, min(avail_kb * 1024, total_b))
+        used_b = total_b - avail_b
+        swap_total_b = values_kb.get("SwapTotal", 0) * 1024
+        swap_free_b = values_kb.get("SwapFree", 0) * 1024
+        swap_used_b = max(0, swap_total_b - swap_free_b)
+        return {
+            "total_bytes": total_b,
+            "available_bytes": avail_b,
+            "used_bytes": used_b,
+            "used_percent": round((used_b / total_b) * 100.0, 1),
+            "swap_total_bytes": swap_total_b,
+            "swap_used_bytes": swap_used_b,
+        }
+
+    def _read_cached_anomalies(self) -> dict[str, Any] | None:
+        with self._diag_lock:
+            cached = self._diag_cache.get("full")
+            if cached:
+                data = cached[1]
+                dash = data.get("dashboard") if isinstance(data.get("dashboard"), dict) else {}
+                warnings = int(dash.get("warnings", 0) or 0)
+                errors = int(dash.get("errors", 0) or 0)
+                return {
+                    "count": warnings + errors,
+                    "warning_count": warnings,
+                    "fail_count": errors,
+                    "unknown_count": int(dash.get("unknown", 0) or 0),
+                    "status": str(dash.get("status") or data.get("overall_status") or "UNKNOWN"),
+                    "collected_at": data.get("generated_at"),
+                    "from_cache": True,
+                }
+        entries = self._read_diagnostic_history(1)
+        if entries:
+            last = entries[0]
+            warnings = int(last.get("warnings", 0) or 0)
+            errors = int(last.get("errors", 0) or 0)
+            return {
+                "count": warnings + errors,
+                "warning_count": warnings,
+                "fail_count": errors,
+                "unknown_count": int(last.get("unknown", 0) or 0),
+                "status": str(last.get("status") or "UNKNOWN"),
+                "collected_at": last.get("generated_at"),
+                "from_cache": False,
+            }
+        return None
+
+    def _compute_overall_health(
+        self,
+        *,
+        disk: dict[str, Any] | None,
+        anomalies: dict[str, Any] | None,
+        alerts: dict[str, Any] | None,
+        maintenance: dict[str, Any] | None,
+    ) -> str:
+        signals: list[str] = []
+        if alerts and isinstance(alerts.get("items"), list):
+            for item in alerts["items"]:
+                sev = str((item or {}).get("severity", "")).upper()
+                if sev in ("CRITICAL", "ERROR", "FAIL"):
+                    signals.append("CRITICAL")
+                elif sev in ("WARN", "WARNING"):
+                    signals.append("WARNING")
+        if anomalies:
+            st = str(anomalies.get("status") or "").upper()
+            if st in ("CRITICAL", "ERROR", "FAIL") or int(anomalies.get("fail_count", 0) or 0) > 0:
+                signals.append("FAIL")
+            elif st in ("WARN", "WARNING") or int(anomalies.get("warning_count", 0) or 0) > 0:
+                signals.append("WARNING")
+            elif st == "OK":
+                signals.append("OK")
+        if disk and disk.get("used_percent") is not None:
+            pct = float(disk["used_percent"])
+            if pct >= 92.0:
+                signals.append("CRITICAL")
+            elif pct >= 85.0:
+                signals.append("WARNING")
+            else:
+                signals.append("OK")
+        if maintenance and int(maintenance.get("paused_count", 0) or 0) > 0:
+            signals.append("WARNING")
+        if not signals:
+            return "UNKNOWN"
+        for level in ("CRITICAL", "FAIL", "WARNING", "OK"):
+            if level in signals:
+                return level
+        return "UNKNOWN"
+
     def _handle_operation(
         self,
         operation: str,
@@ -588,6 +738,8 @@ class DebSlimWorker:
 
         if operation == "history.list":
             limit = int(params["limit"])
+            mode_filter = str(params.get("mode") or "").strip().upper()
+            search_filter = str(params.get("search") or "").strip().lower()
             rows: list[dict[str, Any]] = []
             if self.history_path.is_file():
                 lines = self.history_path.read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -596,12 +748,21 @@ class DebSlimWorker:
                     if not stripped:
                         continue
                     try:
-                        rows.append(json.loads(stripped))
+                        entry = json.loads(stripped)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(entry, dict):
+                        continue
+                    if mode_filter and mode_filter != "ALL" and str(entry.get("mode") or "").upper() != mode_filter:
+                        continue
+                    if search_filter:
+                        haystack = json.dumps(entry, ensure_ascii=False).lower()
+                        if search_filter not in haystack:
+                            continue
+                    rows.append(entry)
                     if len(rows) >= limit:
                         break
-            return {"entries": rows}, None, None, None
+            return {"entries": rows, "count": len(rows), "filters": {"mode": mode_filter, "search": search_filter}}, None, None, None
 
         if operation == "diagnostics.run":
             result = self._get_or_run_diagnostics(
@@ -692,6 +853,505 @@ class DebSlimWorker:
             limit = int(params["limit"])
             entries = self._read_diagnostic_history(limit)
             return {"entries": entries, "count": len(entries), "limit": limit}, None, None, None
+
+        if operation == "overview.get":
+            collected_at = datetime.now(timezone.utc).isoformat()
+            missing: list[dict[str, str]] = []
+            os_ok, os_detail = is_debian_trixie()
+
+            disk: dict[str, Any] | None = None
+            try:
+                disk = get_disk_usage("/")
+            except Exception as exc:
+                missing.append({"source": "disk", "reason": redact_private_text(f"Lecture disque impossible : {exc}")})
+
+            top_home: list[dict[str, Any]] | None = None
+            home_totals: dict[str, Any] | None = None
+            home_summary_text: str | None = None
+            rules_sha: str | None = None
+            try:
+                _, rules_sha, config, protected_paths, _ = self._load_rules_and_protections()
+                home_data = top_home_directories(
+                    "/home",
+                    limit=10,
+                    protected_paths=protected_paths,
+                    cleanable_patterns=get_cleanable_patterns(config),
+                    include_summary=True,
+                )
+                top_home = list(home_data.get("top_home") or [])
+                home_totals = dict(home_data.get("home_totals") or {})
+                home_summary_text = str(home_data.get("home_summary") or "")
+            except Exception as exc:
+                missing.append({"source": "home_scan", "reason": redact_private_text(f"Analyse /home indisponible : {exc}")})
+
+            memory: dict[str, Any] | None = None
+            try:
+                memory = self._read_proc_memory()
+            except Exception as exc:
+                missing.append({"source": "memory", "reason": redact_private_text(f"Collecte RAM indisponible : {exc}")})
+
+            load_info: dict[str, Any] | None = None
+            try:
+                l1, l5, l15 = os.getloadavg()
+                load_info = {
+                    "load_1m": round(l1, 2),
+                    "load_5m": round(l5, 2),
+                    "load_15m": round(l15, 2),
+                    "cpu_count": os.cpu_count(),
+                }
+            except Exception as exc:
+                missing.append({"source": "load", "reason": redact_private_text(f"Charge système indisponible : {exc}")})
+
+            anomalies: dict[str, Any] | None = None
+            try:
+                anomalies = self._read_cached_anomalies()
+                if anomalies is None:
+                    missing.append({
+                        "source": "diagnostics",
+                        "reason": "Aucun diagnostic récent en cache ou dans l'historique. Lancez une analyse dans Diagnostic système.",
+                    })
+            except Exception as exc:
+                missing.append({"source": "diagnostics", "reason": redact_private_text(f"Diagnostic indisponible : {exc}")})
+
+            alerts_info: dict[str, Any] | None = None
+            try:
+                mgr = self._alert_manager()
+                state_present = mgr.alerts_state_path.is_file()
+                active_map = mgr.load_active_alerts()
+                items = [
+                    sanitize_diagnostic_payload(dict(v, key=k))
+                    for k, v in sorted(active_map.items())
+                    if isinstance(v, dict)
+                ]
+                alerts_info = {
+                    "count": len(items),
+                    "items": items,
+                    "state_present": state_present,
+                }
+            except Exception as exc:
+                missing.append({"source": "alerts", "reason": redact_private_text(f"Alertes locales indisponibles : {exc}")})
+
+            latest_snapshot: dict[str, Any] | None = None
+            snapshots_count: int | None = None
+            try:
+                snap_dir = get_snapshot_dir()
+                snaps = list_snapshots(snap_dir)
+                snapshots_count = len(snaps)
+                raw_latest = snaps[0] if snaps else get_latest_snapshot(snap_dir)
+                if raw_latest:
+                    latest_snapshot = {
+                        "timestamp": raw_latest.get("timestamp"),
+                        "age_days": raw_latest.get("age_days"),
+                        "badge": raw_latest.get("badge"),
+                        "deb_slim_version": raw_latest.get("deb_slim_version"),
+                        "schema_version": raw_latest.get("schema_version") or ("v2" if raw_latest.get("manifest_version") else "v1"),
+                        "integrity_status": raw_latest.get("integrity_status") or raw_latest.get("status") or "UNKNOWN",
+                        "snapshot_category": "logical_dpkg",
+                        "full_system_restore_capable": False,
+                    }
+            except Exception as exc:
+                missing.append({"source": "snapshots", "reason": redact_private_text(f"Lecture des snapshots impossible : {exc}")})
+
+            maintenance_info: dict[str, Any] | None = None
+            try:
+                engine = self._maintenance_engine()
+                store = engine.store
+                tasks = engine.list_tasks()
+                enabled_tasks = [t for t in tasks if t.get("enabled") and not t.get("paused")]
+                next_task = enabled_tasks[0] if enabled_tasks else None
+                maintenance_info = {
+                    "total_tasks": len(tasks),
+                    "enabled_count": sum(1 for t in tasks if t.get("enabled")),
+                    "paused_count": sum(1 for t in tasks if t.get("paused")),
+                    "cleanup_flag_present": store.is_cleanup_flag_present(),
+                    "next_task": (
+                        {
+                            "id": next_task.get("id"),
+                            "name": next_task.get("name"),
+                            "on_calendar": next_task.get("on_calendar"),
+                            "kind": next_task.get("kind"),
+                            "next_elapse": (next_task.get("timer") or {}).get("next_elapse"),
+                        }
+                        if next_task
+                        else None
+                    ),
+                }
+            except Exception as exc:
+                missing.append({"source": "maintenance", "reason": redact_private_text(f"État maintenance indisponible : {exc}")})
+
+            overall_health = self._compute_overall_health(
+                disk=disk,
+                anomalies=anomalies,
+                alerts=alerts_info,
+                maintenance=maintenance_info,
+            )
+            payload = sanitize_diagnostic_payload({
+                "collected_at": collected_at,
+                "read_only": True,
+                "overall_health": overall_health,
+                "os": {"supported": os_ok, "detail": os_detail},
+                "disk": disk,
+                "home_totals": home_totals,
+                "home_summary": home_summary_text,
+                "top_home": top_home,
+                "memory": memory,
+                "load": load_info,
+                "anomalies": anomalies,
+                "alerts": alerts_info,
+                "snapshots_count": snapshots_count,
+                "latest_snapshot": latest_snapshot,
+                "maintenance": maintenance_info,
+                "missing_sources": missing,
+            })
+            return payload, rules_sha, None, None
+
+        if operation == "maintenance.status":
+            collected_at = datetime.now(timezone.utc).isoformat()
+            missing_m: list[dict[str, str]] = []
+            status_data: dict[str, Any] | None = None
+            alerts_data: dict[str, Any] | None = None
+            try:
+                engine = self._maintenance_engine()
+                status_data = engine.task_status()
+            except Exception as exc:
+                missing_m.append({"source": "maintenance_tasks", "reason": redact_private_text(f"Tâches indisponibles : {exc}")})
+            try:
+                mgr = self._alert_manager()
+                active_map = mgr.load_active_alerts()
+                items = [
+                    sanitize_diagnostic_payload(dict(v, key=k))
+                    for k, v in sorted(active_map.items())
+                    if isinstance(v, dict)
+                ]
+                alerts_data = {
+                    "count": len(items),
+                    "items": items,
+                    "state_present": mgr.alerts_state_path.is_file(),
+                }
+            except Exception as exc:
+                missing_m.append({"source": "alerts", "reason": redact_private_text(f"Alertes indisponibles : {exc}")})
+            return (
+                sanitize_diagnostic_payload({
+                    "collected_at": collected_at,
+                    "read_only": True,
+                    "status": status_data,
+                    "alerts": alerts_data,
+                    "missing_sources": missing_m,
+                }),
+                None,
+                None,
+                None,
+            )
+
+        if operation == "maintenance.history":
+            limit = int(params["limit"])
+            task_filter = str(params.get("task_id") or "").strip()
+            status_filter = str(params.get("status") or "").strip().upper()
+            collected_at = datetime.now(timezone.utc).isoformat()
+            missing_h: list[dict[str, str]] = []
+            runs: list[dict[str, Any]] = []
+            notifications: list[dict[str, Any]] = []
+            try:
+                store = self._maintenance_store()
+                raw_runs = store.load_runs(task_id=task_filter or None, limit=max(limit, 100))
+                if status_filter and status_filter != "ALL":
+                    raw_runs = [r for r in raw_runs if str(r.get("status") or "").upper() == status_filter]
+                runs = raw_runs[:limit]
+                notifications = store.load_notifications(limit=min(limit, 50))
+            except Exception as exc:
+                missing_h.append({"source": "maintenance_history", "reason": redact_private_text(f"Historique maintenance indisponible : {exc}")})
+            return (
+                sanitize_diagnostic_payload({
+                    "collected_at": collected_at,
+                    "read_only": True,
+                    "limit": limit,
+                    "filters": {"task_id": task_filter, "status": status_filter},
+                    "runs": runs,
+                    "notifications": notifications,
+                    "missing_sources": missing_h,
+                }),
+                None,
+                None,
+                None,
+            )
+
+        if operation == "admin.settings.get":
+            collected_at = datetime.now(timezone.utc).isoformat()
+            settings = load_admin_settings(self.admin_settings_path)
+            return (
+                sanitize_diagnostic_payload({
+                    "collected_at": collected_at,
+                    "read_only": True,
+                    "settings": settings,
+                    "constraints": settings_constraints(),
+                }),
+                None,
+                None,
+                None,
+            )
+
+        if operation == "admin.settings.update":
+            try:
+                updated = save_admin_settings_patch(
+                    params,
+                    actor_uid=peer.uid,
+                    path=self.admin_settings_path,
+                )
+            except ValueError as exc:
+                raise IPCError(ERR_INVALID_PARAMS, str(exc)) from exc
+            except RuntimeError as exc:
+                raise IPCError(ERR_EXECUTION_FAILED, str(exc)) from exc
+            return (
+                sanitize_diagnostic_payload({
+                    "ok": True,
+                    "status": "UPDATED",
+                    "settings": updated,
+                    "constraints": settings_constraints(),
+                }),
+                None,
+                None,
+                None,
+            )
+
+        if operation == "admin.services.status":
+            collected_at = datetime.now(timezone.utc).isoformat()
+            engine = self._maintenance_engine()
+            systemd_ok = engine.systemd.is_available()
+            services: list[dict[str, Any]] = []
+            for unit in (
+                "deb-slim-worker.socket",
+                "deb-slim-worker.service",
+                "deb-slim-web.service",
+            ):
+                active = "UNAVAILABLE"
+                enabled = "UNAVAILABLE"
+                if systemd_ok:
+                    try:
+                        r_act = engine.systemd._runner(["systemctl", "is-active", unit], 5.0)
+                        active = (r_act.stdout or r_act.stderr or "unknown").strip().splitlines()[0]
+                    except Exception:
+                        active = "UNKNOWN"
+                    try:
+                        r_en = engine.systemd._runner(["systemctl", "is-enabled", unit], 5.0)
+                        enabled = (r_en.stdout or r_en.stderr or "unknown").strip().splitlines()[0]
+                    except Exception:
+                        enabled = "UNKNOWN"
+                services.append({"unit": unit, "active_state": active, "enabled_state": enabled})
+
+            permissions_matrix = [
+                {"action": "Consultation & diagnostics", "required_role": "session_web", "destructive": False},
+                {"action": "Profil de nettoyage & rétention", "required_role": "session_web + CSRF", "destructive": False},
+                {"action": "Activation tâches lecture seule", "required_role": "session_web + CSRF", "destructive": False},
+                {"action": "Activation cache-clean planifiée", "required_role": "root (uid=0) + confirmation CLI", "destructive": True},
+                {"action": "Exécution nettoyage / restauration", "required_role": "jeton HMAC dry-run + confirmation", "destructive": True},
+                {"action": "Édition rules.yaml", "required_role": "sudo local (refusé via web 403)", "destructive": True},
+            ]
+            return (
+                sanitize_diagnostic_payload({
+                    "collected_at": collected_at,
+                    "read_only": True,
+                    "systemd_available": systemd_ok,
+                    "services": services,
+                    "permissions": permissions_matrix,
+                    "caller_uid": peer.uid,
+                    "multi_host_enabled": False,
+                }),
+                None,
+                None,
+                None,
+            )
+
+        if operation == "maintenance.task.toggle":
+            engine = self._maintenance_engine()
+            task_id = params["task_id"]
+            enabled = bool(params["enabled"])
+            confirm = bool(params.get("confirm", False))
+            try:
+                if enabled:
+                    res = engine.enable_task(
+                        task_id,
+                        confirm=confirm,
+                        actor_uid=peer.uid,
+                        apply_systemd=False,
+                    )
+                else:
+                    # Désactiver une tâche destructive exige aussi root si non-local
+                    spec = engine.store.get_task(task_id)
+                    if spec.destructive and peer.uid != 0:
+                        return (
+                            {
+                                "ok": False,
+                                "status": "PERMISSION_DENIED",
+                                "reason": "La gestion d'une tâche de nettoyage destructive est réservée à root (CLI).",
+                                "task_id": task_id,
+                            },
+                            None,
+                            None,
+                            None,
+                        )
+                    res = engine.disable_task(
+                        task_id,
+                        actor_uid=peer.uid,
+                        apply_systemd=False,
+                    )
+            except KeyError as exc:
+                raise IPCError(ERR_NOT_FOUND, f"Tâche introuvable : {task_id}") from exc
+            except ValueError as exc:
+                raise IPCError(ERR_INVALID_PARAMS, str(exc)) from exc
+            return sanitize_diagnostic_payload(res), None, None, None
+
+        if operation == "snapshots.verify":
+            snap_dir = get_snapshot_dir()
+            ver = verify_snapshot(params["snapshot_id"], snap_dir)
+            return sanitize_diagnostic_payload({**ver, "read_only": True}), None, None, None
+
+        if operation == "snapshots.compare":
+            snap_dir = get_snapshot_dir()
+            try:
+                diff = compare_snapshots(params["base_id"], params["target_id"], snap_dir)
+            except FileNotFoundError as exc:
+                raise IPCError(ERR_NOT_FOUND, str(exc)) from exc
+            except Exception as exc:
+                raise IPCError(ERR_EXECUTION_FAILED, redact_private_text(f"Comparaison impossible : {exc}")) from exc
+            return sanitize_diagnostic_payload({**diff, "read_only": True}), None, None, None
+
+        if operation == "report.export":
+            fmt = str(params["format"]).lower()
+            period_label = params.get("period_label")
+            diag_payload: dict[str, Any] | None = None
+            with self._diag_lock:
+                cached = self._diag_cache.get("full")
+                if cached:
+                    diag_payload = dict(cached[1])
+            alerts_list: list[dict[str, Any]] = []
+            try:
+                active_map = self._alert_manager().load_active_alerts()
+                alerts_list = [
+                    dict(v, key=k) for k, v in sorted(active_map.items()) if isinstance(v, dict)
+                ]
+            except Exception:
+                pass
+            scheduled_runs: list[dict[str, Any]] = []
+            try:
+                scheduled_runs = self._maintenance_store().load_runs(limit=50)
+            except Exception:
+                pass
+            exec_history: list[dict[str, Any]] = []
+            if self.history_path.is_file():
+                for line in reversed(self.history_path.read_text(encoding="utf-8", errors="ignore").splitlines()):
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        parsed = json.loads(s)
+                        if isinstance(parsed, dict):
+                            exec_history.append(parsed)
+                    except json.JSONDecodeError:
+                        continue
+                    if len(exec_history) >= 50:
+                        break
+            snaps_list: list[dict[str, Any]] = []
+            try:
+                snaps_list = list_snapshots(get_snapshot_dir(), include_invalid=True)
+            except Exception:
+                pass
+            report = build_maintenance_report(
+                period_label=period_label,
+                diagnostic_payload=diag_payload,
+                alerts=alerts_list,
+                scheduled_runs=scheduled_runs,
+                execution_history=exec_history,
+                snapshots=snaps_list,
+            )
+            date_slug = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            if fmt == "html":
+                html_str = render_report_html(report)
+                return (
+                    {
+                        "format": "html",
+                        "filename": f"deb-slim-rapport-{date_slug}.html",
+                        "content_type": "text/html; charset=utf-8",
+                        "generated_at": report.get("generated_at"),
+                        "content": html_str,
+                        "privacy_redacted": True,
+                    },
+                    None,
+                    None,
+                    None,
+                )
+            return (
+                sanitize_diagnostic_payload({
+                    "format": "json",
+                    "filename": f"deb-slim-rapport-{date_slug}.json",
+                    "content_type": "application/json; charset=utf-8",
+                    "generated_at": report.get("generated_at"),
+                    "content": report,
+                    "privacy_redacted": True,
+                }),
+                None,
+                None,
+                None,
+            )
+
+        if operation == "snapshots.providers":
+            collected_at = datetime.now(timezone.utc).isoformat()
+            data = probe_all_providers()
+            return (
+                sanitize_diagnostic_payload({
+                    "collected_at": collected_at,
+                    "read_only": True,
+                    **data,
+                }),
+                None,
+                None,
+                None,
+            )
+
+        if operation == "security.status":
+            collected_at = datetime.now(timezone.utc).isoformat()
+            missing_s: list[dict[str, str]] = []
+            rpath: str | None = None
+            sha: str | None = None
+            protected_paths: list[str] = []
+            protected_packages: list[str] = []
+            try:
+                rp, sha, _cfg, protected_paths, protected_packages = self._load_rules_and_protections()
+                rpath = str(rp)
+            except Exception as exc:
+                protected_paths, protected_packages = merge_immutable_protections({})
+                missing_s.append({"source": "rules", "reason": redact_private_text(f"Lecture rules.yaml impossible (protections codées en dur actives) : {exc}")})
+            sec_diag: dict[str, Any] | None = None
+            with self._diag_lock:
+                cached_sec = self._diag_cache.get("cat:security")
+                if cached_sec:
+                    sec_diag = dict(cached_sec[1])
+            if sec_diag is None:
+                missing_s.append({
+                    "source": "security_diagnostics",
+                    "reason": "Aucun contrôle sécurité en cache — lancez le module sécurité dans Diagnostic système.",
+                })
+            return (
+                sanitize_diagnostic_payload({
+                    "collected_at": collected_at,
+                    "read_only": True,
+                    "web_read_only": True,
+                    "rules_path": rpath,
+                    "rules_sha256": sha,
+                    "protected_paths": protected_paths,
+                    "protected_packages": protected_packages,
+                    "gnome_critical_packages": sorted(GNOME_CRITICAL_PACKAGES),
+                    "privileges_model": [
+                        {"component": "deb-slim-web", "role": "Interface HTTP non privilégiée", "can_modify_system": False},
+                        {"component": "deb-slim-worker", "role": "Worker root via socket Unix IPC + jeton HMAC à usage unique", "can_modify_system": True},
+                        {"component": "deb-slim-sched", "role": "Tâches planifiées de diagnostic en lecture seule (timers systemd)", "can_modify_system": False},
+                    ],
+                    "security_diagnostics": sec_diag,
+                    "missing_sources": missing_s,
+                }),
+                sha,
+                None,
+                None,
+            )
 
         if operation == "disk.scan":
             target = validate_ipc_scan_path(params["path"])

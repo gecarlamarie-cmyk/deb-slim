@@ -43,3 +43,14 @@ Le mode simulation est le comportement par défaut : aucune modification réelle
 - L'épinglage est enregistré dans `pins.json` afin de ne jamais modifier `manifest.json` ni son SHA-256.
 - La rotation s'exécute **après** le commit réussi d'un nouveau snapshot (dans `executor.py` et `analysis/execution.py`).
 - La rotation ne supprime **jamais** un snapshot `INCOMPLETE`, `CORRUPTED`, épinglé, ou le dernier snapshot sain.
+
+## Fournisseurs natifs système (L4.4 — Btrfs / LVM)
+
+Les fournisseurs natifs (`deb_slim/snapshot_providers/`) sont **strictement séparés** des snapshots logiques `dpkg` et **désactivés par défaut** tant qu'ils ne sont pas validés sur des VMs Debian 13 dédiées :
+
+```bash
+deb-slim snapshot providers [--json]
+```
+
+Voir `L4_4_NATIVE_PROVIDERS_REPORT.md` pour l'architecture `SnapshotProvider`, les prérequis, les seuils d'espace, les limites et les risques.
+

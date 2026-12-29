@@ -131,6 +131,20 @@ class ApplyRequest(BaseModel):
     confirm_irreversible: bool = False
 
 
+class AdminSettingsUpdateRequest(BaseModel):
+    cleaning_profile: str | None = None
+    retention_days: int | None = None
+    min_keep_healthy: int | None = None
+    max_total_mb: int | None = None
+    diagnostics_history_limit: int | None = None
+
+
+class MaintenanceTaskToggleRequest(BaseModel):
+    task_id: str = Field(..., min_length=2, max_length=64)
+    enabled: bool = False
+    confirm: bool = False
+
+
 class ScanRequest(BaseModel):
     path: str = "/home"
     max_depth: int = 3
@@ -624,10 +638,20 @@ async def api_job_status(job_id: str, request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/history")
-async def api_history(request: Request, limit: int = 50) -> dict[str, Any]:
+async def api_history(
+    request: Request,
+    limit: int = 50,
+    mode: str = "",
+    search: str = "",
+) -> dict[str, Any]:
     session = _require_session(request)
     clamped = max(1, min(int(limit), 200))
-    return await _ipc_call(request, session, "list_history", limit=clamped)
+    kwargs: dict[str, Any] = {"limit": clamped}
+    if mode.strip():
+        kwargs["mode"] = mode.strip().upper()
+    if search.strip():
+        kwargs["search"] = search.strip()[:64]
+    return await _ipc_call(request, session, "list_history", **kwargs)
 
 
 @app.get("/api/meta-packages")
@@ -793,4 +817,149 @@ async def api_diagnostics_item(
             f"Utilisez une catégorie ({', '.join(DIAGNOSTIC_CATEGORIES)}) ou un identifiant (<catégorie>.<contrôle>)."
         ),
     )
+
+
+@app.get("/api/overview")
+async def api_overview(request: Request) -> dict[str, Any]:
+    """Agrège la vue d'ensemble Dashboard 2.0 via deb-slim-worker (lecture seule, sans données inventées)."""
+    session = _require_session(request)
+    return await _ipc_call(request, session, "get_overview")
+
+
+@app.get("/api/maintenance/status")
+async def api_maintenance_status(request: Request) -> dict[str, Any]:
+    """Retourne l'état des tâches planifiées L5.2 et des alertes actives L5.3 via IPC."""
+    session = _require_session(request)
+    return await _ipc_call(request, session, "get_maintenance_status")
+
+
+@app.get("/api/maintenance/history")
+async def api_maintenance_history(
+    request: Request,
+    limit: int = 50,
+    task_id: str = "",
+    status: str = "",
+) -> dict[str, Any]:
+    """Retourne l'historique borné et filtrable des exécutions planifiées et notifications locales via IPC."""
+    session = _require_session(request)
+    clamped = max(1, min(int(limit), 200))
+    kwargs: dict[str, Any] = {"limit": clamped}
+    if task_id.strip():
+        kwargs["task_id"] = task_id.strip()
+    if status.strip():
+        kwargs["status"] = status.strip().upper()
+    return await _ipc_call(request, session, "list_maintenance_history", **kwargs)
+
+
+@app.get("/api/snapshots/providers")
+async def api_snapshot_providers(request: Request) -> dict[str, Any]:
+    """Retourne l'état des fournisseurs natifs Btrfs/LVM (séparés des snapshots dpkg) via IPC."""
+    session = _require_session(request)
+    return await _ipc_call(request, session, "get_snapshot_providers")
+
+
+@app.get("/api/security/status")
+async def api_security_status(request: Request) -> dict[str, Any]:
+    """Retourne les protections immuables et le modèle de séparation web/worker via IPC."""
+    session = _require_session(request)
+    return await _ipc_call(request, session, "get_security_status")
+
+
+@app.get("/api/admin/settings")
+async def api_admin_settings_get(request: Request) -> dict[str, Any]:
+    """Retourne le profil de nettoyage et la politique de rétention (lecture via IPC)."""
+    session = _require_session(request)
+    return await _ipc_call(request, session, "get_admin_settings")
+
+
+@app.post("/api/admin/settings")
+async def api_admin_settings_update(
+    payload: AdminSettingsUpdateRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Met à jour de façon validée le profil et la rétention (préserve les autres clés)."""
+    session = _require_session(request)
+    patch: dict[str, Any] = {}
+    for key in (
+        "cleaning_profile",
+        "retention_days",
+        "min_keep_healthy",
+        "max_total_mb",
+        "diagnostics_history_limit",
+    ):
+        val = getattr(payload, key, None)
+        if val is not None:
+            patch[key] = val
+    if not patch:
+        raise HTTPException(status_code=400, detail="Aucun paramètre valide fourni.")
+    return await _ipc_call(request, session, "update_admin_settings", patch)
+
+
+@app.get("/api/admin/services")
+async def api_admin_services_status(request: Request) -> dict[str, Any]:
+    """Retourne l'état des services systemd et la matrice des autorisations via IPC."""
+    session = _require_session(request)
+    return await _ipc_call(request, session, "get_admin_services_status")
+
+
+@app.post("/api/maintenance/tasks/toggle")
+async def api_maintenance_task_toggle(
+    payload: MaintenanceTaskToggleRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Active ou désactive une tâche planifiée en déléguant le contrôle d'autorisation au worker."""
+    session = _require_session(request)
+    res = await _ipc_call(
+        request,
+        session,
+        "toggle_maintenance_task",
+        payload.task_id.strip(),
+        bool(payload.enabled),
+        confirm=bool(payload.confirm),
+    )
+    status = str(res.get("status") or "").upper()
+    if status == "PERMISSION_DENIED":
+        raise HTTPException(status_code=403, detail=str(res.get("reason") or "Permission refusée."))
+    if status == "CONFIRMATION_REQUIRED":
+        raise HTTPException(status_code=409, detail=str(res.get("reason") or "Confirmation requise."))
+    return res
+
+
+@app.get("/api/snapshots/verify")
+async def api_snapshot_verify(request: Request, snapshot_id: str = "") -> dict[str, Any]:
+    """Vérifie l'intégrité d'un snapshot logique dpkg via IPC."""
+    session = _require_session(request)
+    cleaned = snapshot_id.strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Paramètre 'snapshot_id' requis.")
+    return await _ipc_call(request, session, "verify_snapshot", cleaned)
+
+
+@app.get("/api/snapshots/compare")
+async def api_snapshot_compare(
+    request: Request,
+    base: str = "",
+    target: str = "",
+) -> dict[str, Any]:
+    """Compare deux snapshots logiques dpkg (sans exposer le contenu des fichiers) via IPC."""
+    session = _require_session(request)
+    b = base.strip()
+    t = target.strip()
+    if not b or not t:
+        raise HTTPException(status_code=400, detail="Paramètres 'base' et 'target' requis.")
+    return await _ipc_call(request, session, "compare_snapshots", b, t)
+
+
+@app.get("/api/reports/export")
+async def api_reports_export(
+    request: Request,
+    format: str = "json",
+    period_label: str | None = None,
+) -> dict[str, Any]:
+    """Exporte un rapport structuré JSON ou HTML (échappé, sans secrets) via IPC."""
+    session = _require_session(request)
+    fmt = format.strip().lower()
+    if fmt not in ("json", "html"):
+        raise HTTPException(status_code=400, detail="Format invalide (attendu : json ou html).")
+    return await _ipc_call(request, session, "export_report", fmt, period_label=period_label)
 

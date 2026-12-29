@@ -2165,3 +2165,183 @@ def rotate_snapshots(
         max_total_bytes=max_total_bytes,
     )
     return report["removed"]
+
+
+_MAX_DIFF_ITEMS = 200
+
+
+def _load_snapshot_compare_view(base_dir: Path, entry: dict[str, Any]) -> dict[str, Any]:
+    """Charge une vue comparable en lecture seule (jamais le contenu brut des configs)."""
+    sid = entry["snapshot_id"]
+    schema = entry.get("schema_version") or "1.0"
+    is_v2 = str(schema).startswith("2")
+
+    packages: dict[str, str] = {}
+    manual: set[str] = set()
+    auto: set[str] = set()
+    holds: set[str] = set()
+    configs: dict[str, str] = {}
+    kernel_release: str | None = None
+    rules_sha256: str | None = None
+    apt_sources_count = 0
+
+    if is_v2:
+        snap_dir = _snapshots_subdir(base_dir) / sid
+        manifest_path = snap_dir / "manifest.json"
+        if manifest_path.is_file() and not manifest_path.is_symlink():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            sys_info = manifest.get("system") if isinstance(manifest.get("system"), dict) else {}
+            kernel_release = sys_info.get("kernel_running") or None
+            deb_info = manifest.get("deb_slim") if isinstance(manifest.get("deb_slim"), dict) else {}
+            rules_sha256 = deb_info.get("rules_sha256")
+            summary_info = manifest.get("summary") if isinstance(manifest.get("summary"), dict) else {}
+            apt_sources_count = int(summary_info.get("apt_sources_count") or 0)
+
+        pkg_file = snap_dir / "packages.tsv"
+        if pkg_file.is_file() and not pkg_file.is_symlink():
+            for row in _parse_packages_tsv(pkg_file.read_text(encoding="utf-8", errors="ignore")):
+                if _is_installed_status(row["status"]):
+                    packages[row["package"]] = row.get("version") or ""
+                if _is_hold_status(row["status"]):
+                    holds.add(row["package"])
+
+        man_file = snap_dir / "selections" / "manual.txt"
+        if man_file.is_file() and not man_file.is_symlink():
+            manual = set(_sort_lines(man_file.read_text(encoding="utf-8", errors="ignore")))
+
+        auto_file = snap_dir / "selections" / "auto.txt"
+        if auto_file.is_file() and not auto_file.is_symlink():
+            auto = set(_sort_lines(auto_file.read_text(encoding="utf-8", errors="ignore")))
+
+        holds_file = snap_dir / "selections" / "holds.txt"
+        if holds_file.is_file() and not holds_file.is_symlink():
+            holds.update(_sort_lines(holds_file.read_text(encoding="utf-8", errors="ignore")))
+
+        cfg_idx = snap_dir / "configs" / "index.json"
+        if cfg_idx.is_file() and not cfg_idx.is_symlink():
+            idx_data = json.loads(cfg_idx.read_text(encoding="utf-8"))
+            for item in idx_data.get("files") or []:
+                if isinstance(item, dict) and item.get("path"):
+                    configs[str(item["path"])] = str(item.get("sha256") or "")
+    else:
+        meta_file = base_dir / f"meta-{sid}.json"
+        if meta_file.is_file() and not meta_file.is_symlink():
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            kernel_release = meta.get("kernel")
+            rules_sha256 = meta.get("rules_sha256")
+
+        pkg_file = base_dir / f"packages-{sid}.tsv"
+        if pkg_file.is_file() and not pkg_file.is_symlink():
+            for row in _parse_packages_tsv(pkg_file.read_text(encoding="utf-8", errors="ignore")):
+                if _is_installed_status(row["status"]):
+                    packages[row["package"]] = row.get("version") or ""
+                if _is_hold_status(row["status"]):
+                    holds.add(row["package"])
+
+        man_file = base_dir / f"manual-{sid}.txt"
+        if man_file.is_file() and not man_file.is_symlink():
+            manual = set(_sort_lines(man_file.read_text(encoding="utf-8", errors="ignore")))
+
+    return {
+        "summary": {
+            "snapshot_id": sid,
+            "schema_version": schema,
+            "status": entry.get("status") or "UNKNOWN",
+            "kernel": kernel_release,
+            "rules_sha256": rules_sha256,
+            "apt_sources_count": apt_sources_count,
+            "packages_count": len(packages),
+            "configs_count": len(configs),
+        },
+        "packages": packages,
+        "manual": manual,
+        "auto": auto,
+        "holds": holds,
+        "configs": configs,
+    }
+
+
+def _cap_list(items: list[Any], limit: int = _MAX_DIFF_ITEMS) -> tuple[list[Any], bool]:
+    if len(items) <= limit:
+        return items, False
+    return items[:limit], True
+
+
+def compare_snapshots(
+    base_id: str,
+    target_id: str,
+    snapshot_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Compare deux snapshots logiques dpkg (v1 ou v2) sans exposer le contenu des fichiers."""
+    base_dir = _select_snapshot_dir(snapshot_dir, for_write=False)
+    base_entry = find_snapshot(base_id, base_dir, include_invalid=True)
+    if base_entry is None:
+        raise FileNotFoundError(f"Snapshot de référence introuvable : {base_id}")
+    target_entry = find_snapshot(target_id, base_dir, include_invalid=True)
+    if target_entry is None:
+        raise FileNotFoundError(f"Snapshot cible introuvable : {target_id}")
+
+    a = _load_snapshot_compare_view(base_dir, base_entry)
+    b = _load_snapshot_compare_view(base_dir, target_entry)
+
+    a_pkgs, b_pkgs = a["packages"], b["packages"]
+    added_names = sorted(set(b_pkgs) - set(a_pkgs))
+    removed_names = sorted(set(a_pkgs) - set(b_pkgs))
+    changed_names = sorted(name for name in (set(a_pkgs) & set(b_pkgs)) if a_pkgs[name] != b_pkgs[name])
+
+    added_capped, added_trunc = _cap_list([{"package": p, "version": b_pkgs[p]} for p in added_names])
+    removed_capped, removed_trunc = _cap_list([{"package": p, "version": a_pkgs[p]} for p in removed_names])
+    changed_capped, changed_trunc = _cap_list(
+        [{"package": p, "from_version": a_pkgs[p], "to_version": b_pkgs[p]} for p in changed_names]
+    )
+
+    cfg_a, cfg_b = a["configs"], b["configs"]
+    cfg_added = sorted(set(cfg_b) - set(cfg_a))
+    cfg_removed = sorted(set(cfg_a) - set(cfg_b))
+    cfg_modified = sorted(path for path in (set(cfg_a) & set(cfg_b)) if cfg_a[path] != cfg_b[path])
+
+    man_add, man_add_t = _cap_list(sorted(b["manual"] - a["manual"]))
+    man_rem, man_rem_t = _cap_list(sorted(a["manual"] - b["manual"]))
+    auto_add, auto_add_t = _cap_list(sorted(b["auto"] - a["auto"]))
+    auto_rem, auto_rem_t = _cap_list(sorted(a["auto"] - b["auto"]))
+    hold_add, hold_add_t = _cap_list(sorted(b["holds"] - a["holds"]))
+    hold_rem, hold_rem_t = _cap_list(sorted(a["holds"] - b["holds"]))
+
+    return {
+        "base": a["summary"],
+        "target": b["summary"],
+        "full_system_restore_capable": False,
+        "packages": {
+            "added_count": len(added_names),
+            "removed_count": len(removed_names),
+            "changed_count": len(changed_names),
+            "added": added_capped,
+            "removed": removed_capped,
+            "changed": changed_capped,
+            "truncated": added_trunc or removed_trunc or changed_trunc,
+        },
+        "selections": {
+            "manual_added": man_add,
+            "manual_removed": man_rem,
+            "auto_added": auto_add,
+            "auto_removed": auto_rem,
+            "holds_added": hold_add,
+            "holds_removed": hold_rem,
+            "truncated": man_add_t or man_rem_t or auto_add_t or auto_rem_t or hold_add_t or hold_rem_t,
+        },
+        "configs": {
+            "added": cfg_added[:_MAX_DIFF_ITEMS],
+            "removed": cfg_removed[:_MAX_DIFF_ITEMS],
+            "modified": [
+                {"path": p, "from_sha256": cfg_a[p], "to_sha256": cfg_b[p]}
+                for p in cfg_modified[:_MAX_DIFF_ITEMS]
+            ],
+            "content_exposed": False,
+        },
+        "metadata_changes": {
+            "kernel_changed": a["summary"]["kernel"] != b["summary"]["kernel"],
+            "rules_sha256_changed": a["summary"]["rules_sha256"] != b["summary"]["rules_sha256"],
+            "apt_sources_delta": b["summary"]["apt_sources_count"] - a["summary"]["apt_sources_count"],
+        },
+    }
+

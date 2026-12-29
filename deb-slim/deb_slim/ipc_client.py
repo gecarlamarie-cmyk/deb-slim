@@ -110,8 +110,19 @@ class DebSlimIPCClient:
     def list_snapshots(self) -> dict[str, Any]:
         return self.call("snapshots.list", {})
 
-    def list_history(self, limit: int = 50) -> dict[str, Any]:
-        return self.call("history.list", {"limit": limit})
+    def list_history(
+        self,
+        limit: int = 50,
+        *,
+        mode: str = "",
+        search: str = "",
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": limit}
+        if mode:
+            params["mode"] = mode
+        if search:
+            params["search"] = search
+        return self.call("history.list", params)
 
     def disk_usage(self) -> dict[str, Any]:
         return self.call("disk.usage", {})
@@ -182,4 +193,73 @@ class DebSlimIPCClient:
 
     def list_diagnostics_history(self, limit: int = 20) -> dict[str, Any]:
         return self.call("diagnostics.history", {"limit": limit})
+
+    def get_overview(self) -> dict[str, Any]:
+        return self.call("overview.get", {}, timeout=35.0)
+
+    def get_maintenance_status(self) -> dict[str, Any]:
+        return self.call("maintenance.status", {}, timeout=20.0)
+
+    def list_maintenance_history(
+        self,
+        limit: int = 50,
+        *,
+        task_id: str = "",
+        status: str = "",
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": limit}
+        if task_id:
+            params["task_id"] = task_id
+        if status:
+            params["status"] = status
+        return self.call("maintenance.history", params, timeout=20.0)
+
+    def get_snapshot_providers(self) -> dict[str, Any]:
+        return self.call("snapshots.providers", {}, timeout=20.0)
+
+    def get_security_status(self) -> dict[str, Any]:
+        return self.call("security.status", {}, timeout=20.0)
+
+    def get_admin_settings(self) -> dict[str, Any]:
+        return self.call("admin.settings.get", {}, timeout=15.0)
+
+    def update_admin_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        return self.call("admin.settings.update", patch, timeout=15.0)
+
+    def get_admin_services_status(self) -> dict[str, Any]:
+        return self.call("admin.services.status", {}, timeout=20.0)
+
+    def toggle_maintenance_task(
+        self,
+        task_id: str,
+        enabled: bool,
+        *,
+        confirm: bool = False,
+    ) -> dict[str, Any]:
+        return self.call(
+            "maintenance.task.toggle",
+            {"task_id": task_id, "enabled": enabled, "confirm": confirm},
+            timeout=20.0,
+        )
+
+    def verify_snapshot(self, snapshot_id: str) -> dict[str, Any]:
+        return self.call("snapshots.verify", {"snapshot_id": snapshot_id}, timeout=25.0)
+
+    def compare_snapshots(self, base_id: str, target_id: str) -> dict[str, Any]:
+        return self.call(
+            "snapshots.compare",
+            {"base_id": base_id, "target_id": target_id},
+            timeout=30.0,
+        )
+
+    def export_report(
+        self,
+        fmt: str = "json",
+        *,
+        period_label: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"format": fmt}
+        if period_label is not None:
+            params["period_label"] = period_label
+        return self.call("report.export", params, timeout=30.0)
 

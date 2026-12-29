@@ -89,6 +89,20 @@ READ_OPERATIONS: frozenset[str] = frozenset({
     "diagnostics.category",
     "diagnostics.get_check",
     "diagnostics.history",
+    "overview.get",
+    "maintenance.status",
+    "maintenance.history",
+    "snapshots.providers",
+    "security.status",
+    "admin.settings.get",
+    "admin.services.status",
+    "snapshots.compare",
+    "snapshots.verify",
+    "report.export",
+})
+ADMIN_OPERATIONS: frozenset[str] = frozenset({
+    "admin.settings.update",
+    "maintenance.task.toggle",
 })
 SIMULATION_OPERATIONS: frozenset[str] = frozenset({
     "apply.dry_run",
@@ -98,7 +112,9 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset({
     "apply.execute",
     "restore.execute",
 })
-ALLOWED_OPERATIONS: frozenset[str] = READ_OPERATIONS | SIMULATION_OPERATIONS | MUTATING_OPERATIONS
+ALLOWED_OPERATIONS: frozenset[str] = (
+    READ_OPERATIONS | ADMIN_OPERATIONS | SIMULATION_OPERATIONS | MUTATING_OPERATIONS
+)
 
 # Codes d'erreur stables du protocole IPC.
 ERR_SCHEMA_VERSION = "ERR_SCHEMA_VERSION"
@@ -121,6 +137,11 @@ ERR_NOT_FOUND = "ERR_NOT_FOUND"
 ERR_INTERNAL = "ERR_INTERNAL"
 
 _RULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+_PERIOD_LABEL_RE = re.compile(r"^[0-9A-Za-z_-]{1,32}$")
+_STATUS_FILTER_RE = re.compile(r"^[A-Z0-9_]{1,32}$")
+_ALLOWED_HISTORY_MODES = frozenset({"", "ALL", "DRY_RUN", "APPLY", "RESTORE", "RESTORE_DRY_RUN"})
+_ALLOWED_REPORT_FORMATS = frozenset({"json", "html"})
 _DIAG_CHECK_ID_RE = re.compile(r"^([a-z]+)\.[a-z0-9_]{1,64}$")
 _SNAPSHOT_TS_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}_\d{6}(?:_[0-9]{1,4})?|\d{4}-\d{2}-\d{2}T\d{6}Z-[0-9a-f]{8})$")
 _ALLOWED_CHANNELS = frozenset({"web", "cli", "system"})
@@ -343,16 +364,112 @@ def validate_operation_params(operation: str, raw_params: Any) -> dict[str, Any]
     if not isinstance(raw_params, dict):
         raise IPCError(ERR_INVALID_PARAMS, "'params' doit être un objet JSON.")
 
-    if operation in ("system.ping", "rules.list", "rules.get_raw", "meta_packages.status", "snapshots.list", "disk.usage"):
+    if operation in (
+        "system.ping",
+        "rules.list",
+        "rules.get_raw",
+        "meta_packages.status",
+        "snapshots.list",
+        "snapshots.providers",
+        "disk.usage",
+        "overview.get",
+        "maintenance.status",
+        "security.status",
+        "admin.settings.get",
+        "admin.services.status",
+    ):
         _reject_extra_keys(raw_params, frozenset(), operation)
         return {}
 
     if operation == "history.list":
-        _reject_extra_keys(raw_params, frozenset({"limit"}), operation)
+        _reject_extra_keys(raw_params, frozenset({"limit", "mode", "search"}), operation)
         limit = raw_params.get("limit", 50)
         if not _is_strict_int(limit) or not (1 <= limit <= MAX_HISTORY_LIMIT):
             raise IPCError(ERR_INVALID_PARAMS, f"'limit' doit être un entier entre 1 et {MAX_HISTORY_LIMIT}.")
-        return {"limit": limit}
+        mode = str(raw_params.get("mode") or "").strip().upper()
+        if mode not in _ALLOWED_HISTORY_MODES:
+            raise IPCError(ERR_INVALID_PARAMS, f"Filtre 'mode' invalide : {mode!r}")
+        search = str(raw_params.get("search") or "").strip()
+        if len(search) > 64 or _CTRL_CHAR_RE.search(search):
+            raise IPCError(ERR_INVALID_PARAMS, "Filtre 'search' invalide (max 64 caractères).")
+        cleaned_hist: dict[str, Any] = {"limit": limit}
+        if mode:
+            cleaned_hist["mode"] = mode
+        if search:
+            cleaned_hist["search"] = search
+        return cleaned_hist
+
+    if operation == "maintenance.history":
+        _reject_extra_keys(raw_params, frozenset({"limit", "task_id", "status"}), operation)
+        limit = raw_params.get("limit", 50)
+        if not _is_strict_int(limit) or not (1 <= limit <= MAX_HISTORY_LIMIT):
+            raise IPCError(ERR_INVALID_PARAMS, f"'limit' doit être un entier entre 1 et {MAX_HISTORY_LIMIT}.")
+        task_id = str(raw_params.get("task_id") or "").strip()
+        if task_id and not _TASK_ID_RE.match(task_id):
+            raise IPCError(ERR_INVALID_PARAMS, f"Filtre 'task_id' invalide : {task_id!r}")
+        status_f = str(raw_params.get("status") or "").strip().upper()
+        if status_f and status_f != "ALL" and not _STATUS_FILTER_RE.match(status_f):
+            raise IPCError(ERR_INVALID_PARAMS, f"Filtre 'status' invalide : {status_f!r}")
+        cleaned_mhist: dict[str, Any] = {"limit": limit}
+        if task_id:
+            cleaned_mhist["task_id"] = task_id
+        if status_f:
+            cleaned_mhist["status"] = status_f
+        return cleaned_mhist
+
+    if operation == "snapshots.verify":
+        _reject_extra_keys(raw_params, frozenset({"snapshot_id"}), operation)
+        sid = raw_params.get("snapshot_id")
+        if not isinstance(sid, str) or not _SNAPSHOT_TS_RE.match(sid):
+            raise IPCError(ERR_INVALID_PARAMS, "Format 'snapshot_id' invalide.")
+        return {"snapshot_id": sid}
+
+    if operation == "snapshots.compare":
+        _reject_extra_keys(raw_params, frozenset({"base_id", "target_id"}), operation)
+        base_id = raw_params.get("base_id")
+        target_id = raw_params.get("target_id")
+        if not isinstance(base_id, str) or not _SNAPSHOT_TS_RE.match(base_id):
+            raise IPCError(ERR_INVALID_PARAMS, "Format 'base_id' invalide.")
+        if not isinstance(target_id, str) or not _SNAPSHOT_TS_RE.match(target_id):
+            raise IPCError(ERR_INVALID_PARAMS, "Format 'target_id' invalide.")
+        return {"base_id": base_id, "target_id": target_id}
+
+    if operation == "report.export":
+        _reject_extra_keys(raw_params, frozenset({"format", "period_label"}), operation)
+        fmt = str(raw_params.get("format") or "json").strip().lower()
+        if fmt not in _ALLOWED_REPORT_FORMATS:
+            raise IPCError(ERR_INVALID_PARAMS, "Format d'export invalide (attendu : json ou html).")
+        period_label = raw_params.get("period_label")
+        if period_label is not None:
+            if not isinstance(period_label, str) or not _PERIOD_LABEL_RE.match(period_label):
+                raise IPCError(ERR_INVALID_PARAMS, "Format 'period_label' invalide.")
+        return {"format": fmt, "period_label": period_label}
+
+    if operation == "admin.settings.update":
+        allowed = frozenset({
+            "cleaning_profile",
+            "retention_days",
+            "min_keep_healthy",
+            "max_total_mb",
+            "diagnostics_history_limit",
+        })
+        _reject_extra_keys(raw_params, allowed, operation)
+        if not raw_params:
+            raise IPCError(ERR_INVALID_PARAMS, "Aucun paramètre fourni pour la mise à jour.")
+        return dict(raw_params)
+
+    if operation == "maintenance.task.toggle":
+        _reject_extra_keys(raw_params, frozenset({"task_id", "enabled", "confirm"}), operation)
+        tid = raw_params.get("task_id")
+        if not isinstance(tid, str) or not _TASK_ID_RE.match(tid):
+            raise IPCError(ERR_INVALID_PARAMS, "Identifiant de tâche invalide.")
+        enabled = raw_params.get("enabled")
+        if not isinstance(enabled, bool):
+            raise IPCError(ERR_INVALID_PARAMS, "'enabled' doit être un booléen.")
+        confirm = raw_params.get("confirm", False)
+        if not isinstance(confirm, bool):
+            raise IPCError(ERR_INVALID_PARAMS, "'confirm' doit être un booléen.")
+        return {"task_id": tid, "enabled": enabled, "confirm": confirm}
 
     if operation == "disk.top_home":
         _reject_extra_keys(raw_params, frozenset({"limit"}), operation)

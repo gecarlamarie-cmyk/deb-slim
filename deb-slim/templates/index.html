@@ -3,216 +3,704 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>deb-slim — Maintenance Debian 13 (trixie) + GNOME</title>
+  <title>deb-slim — Dashboard 2.0 · Debian 13 (trixie) + GNOME</title>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+  <a href="#main-content" class="skip-link">Aller au contenu principal</a>
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
   <!-- Écran de connexion local (session HttpOnly + CSRF en mémoire) -->
   <div id="auth-overlay" class="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="auth-title">
     <form id="auth-form" class="auth-card" autocomplete="off">
       <div class="brand">deb-slim</div>
-      <h2 id="auth-title" style="margin: 8px 0 6px;">Authentification locale requise</h2>
-      <p class="subtitle" style="margin-bottom: 14px;">
+      <h2 id="auth-title" class="modal-heading">Authentification locale requise</h2>
+      <p class="subtitle auth-subtitle">
         Saisissez le jeton d'administration local stocké sur la VM
         (<code class="mono">sudo cat /etc/deb-slim/auth.token</code>).
       </p>
       <label for="auth-token-input" class="meta-line">Jeton d'administration</label>
-      <input id="auth-token-input" type="password" class="input" style="width: 100%; margin: 6px 0 12px;" placeholder="Coller le jeton local…" autocomplete="off" required>
+      <input id="auth-token-input" type="password" class="input input-full" placeholder="Coller le jeton local…" autocomplete="off" required>
       <div id="auth-error" class="auth-error hidden" role="alert"></div>
-      <button id="btn-auth-submit" type="submit" class="btn-primary" style="width: 100%; justify-content: center;">
+      <button id="btn-auth-submit" type="submit" class="btn-primary btn-full">
         <span class="btn-label">Se connecter</span>
         <span class="spinner hidden" aria-hidden="true"></span>
       </button>
     </form>
   </div>
 
+  <div id="nav-backdrop" class="nav-backdrop hidden" aria-hidden="true"></div>
+
   <div class="shell">
-    <aside class="sidebar">
-      <div class="brand">deb-slim</div>
-      <div class="meta-line">{{ os_version }} · v{{ version }}</div>
-      <nav class="nav" id="nav">
-        <button data-tab="dashboard" class="active">Dashboard</button>
-        <button data-tab="scan">Scan disque</button>
-        <button data-tab="rules">Règles</button>
-        <button data-tab="dryrun">Rapport dry-run</button>
-        <button data-tab="snapshots">Snapshots</button>
-        <button data-tab="history">Historique</button>
-        <button data-tab="config">Configuration</button>
+    <aside id="sidebar" class="sidebar" aria-label="Menu latéral">
+      <div class="sidebar-header">
+        <div>
+          <div class="brand">deb-slim</div>
+          <div class="meta-line">{{ os_version }} · v{{ version }}</div>
+        </div>
+        <button id="btn-nav-close" type="button" class="btn-icon mobile-only" aria-label="Fermer le menu">✕</button>
+      </div>
+
+      <nav class="nav" id="nav" aria-label="Navigation principale">
+        <div class="nav-group">
+          <div class="nav-group-label">Supervision</div>
+          <button type="button" data-tab="overview" class="active" aria-current="page">Vue d'ensemble</button>
+          <button type="button" data-tab="diagnostics">Diagnostic système</button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">Système</div>
+          <button type="button" data-tab="storage">Stockage et nettoyage</button>
+          <button type="button" data-tab="packages">Gestion des paquets</button>
+          <button type="button" data-tab="security">Sécurité et protections</button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">Protection &amp; suivi</div>
+          <button type="button" data-tab="snapshots">Snapshots et restauration</button>
+          <button type="button" data-tab="maintenance">Maintenance planifiée</button>
+          <button type="button" data-tab="history">Historique et rapports</button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">Administration</div>
+          <button type="button" data-tab="config">Configuration</button>
+        </div>
       </nav>
+
       <div class="sidebar-footer">
-        <div id="sidebar-rules-path">{{ rules_path }}</div>
+        <div id="sidebar-rules-path" class="truncate-path">{{ rules_path }}</div>
         <div id="sidebar-rules-sha" class="mono">sha256: {{ rules_sha256 }}</div>
       </div>
     </aside>
 
-    <main class="main">
+    <div class="main">
       <header class="topbar">
-        <div id="breadcrumb" class="breadcrumb">deb-slim / Dashboard</div>
+        <div class="topbar-left">
+          <button id="btn-nav-toggle" type="button" class="btn-secondary mobile-only" aria-controls="sidebar" aria-expanded="false">Menu</button>
+          <div id="breadcrumb" class="breadcrumb">deb-slim / Vue d'ensemble</div>
+        </div>
         <div class="controls">
-          <button id="btn-quick-dryrun" class="btn-primary">Simuler (dry-run)</button>
-          <button id="btn-logout" class="btn-secondary hidden">Déconnexion</button>
+          <button id="btn-refresh-current" type="button" class="btn-secondary">Actualiser</button>
+          <button id="btn-quick-dryrun" type="button" class="btn-primary">Simuler (dry-run)</button>
+          <button id="btn-logout" type="button" class="btn-secondary hidden">Déconnexion</button>
         </div>
       </header>
 
       <div id="worker-banner" class="worker-banner hidden" role="alert">
         Service privilégié <strong>deb-slim-worker</strong> indisponible. Vérifiez
-        <code>systemctl status deb-slim-worker.socket</code> puis actualisez la page.
+        <code class="mono">systemctl status deb-slim-worker.socket</code> puis actualisez la page.
       </div>
 
-      <section id="tab-dashboard" class="panel active">
-        <div id="meta-warning-banner" class="dash-warning hidden" role="alert" style="background: #fee2e2; border: 2px solid #dc2626; color: #991b1b; padding: 12px; border-radius: 8px; margin-bottom: 16px;"></div>
-        <h1>Espace disque et utilisateurs</h1>
-        <p class="subtitle">Mode conservateur actif : GNOME, Brave, GitHub Copilot et Mistral Vibe sont préservés.</p>
-        <div id="disk-summary" class="metrics-row"></div>
-        <div class="dash-warning" role="note">
-          La taille affichée ne signifie pas que tout peut être supprimé. Seuls les dossiers marqués
-          <strong>NETTOYABLE</strong> correspondent aux règles de nettoyage actuelles; aucune action
-          n'est lancée depuis le Dashboard. Pour un dossier parent, seule la taille des cibles présentes
-          est comptée comme récupérable.
-        </div>
-        <h2>Volume des dossiers analysés</h2>
-        <p id="home-summary" class="subtitle">Calcul du volume des dossiers du Top 10…</p>
-        <div id="home-summary-cards" class="metrics-row"></div>
-        <h2>Top 10 dossiers /home/*</h2>
-        <div class="dashboard-legend" aria-label="Légende des statuts">
-          <span><span class="protection-badge protection-cleanable"><span aria-hidden="true">🧹</span> NETTOYABLE</span> Cible ou parent d'une cible de nettoyage</span>
-          <span><span class="protection-badge protection-protected"><span aria-hidden="true">🔒</span> PROTÉGÉ</span> Préservé par les protections</span>
-          <span><span class="protection-badge protection-neutral"><span aria-hidden="true">⚪</span> NEUTRE</span> À analyser, non classé</span>
-        </div>
-        <div class="dashboard-table-wrap">
-          <table class="data-table dashboard-table">
-            <thead>
-              <tr><th>Chemin</th><th>Utilisateur</th><th class="right">Éléments</th><th class="right">Taille</th><th>Statut</th></tr>
-            </thead>
-            <tbody id="top-home-body"></tbody>
-          </table>
-        </div>
-      </section>
+      <main id="main-content" class="content">
+        <!-- 1. VUE D'ENSEMBLE -->
+        <section id="tab-overview" class="panel active" aria-labelledby="title-overview">
+          <div id="meta-warning-banner" class="dash-banner dash-banner-danger hidden" role="alert"></div>
 
-      <section id="tab-scan" class="panel">
-        <div class="row-between">
-          <div>
-            <h1>Scanner hiérarchique</h1>
-            <p class="subtitle">Délégué au worker en lecture seule (racines autorisées : <code>/home</code>, <code>/usr</code>, <code>/var</code>, <code>/opt</code>).</p>
+          <div class="row-between">
+            <div>
+              <h1 id="title-overview">Vue d'ensemble</h1>
+              <p class="subtitle">Mode conservateur actif : GNOME, Brave, GitHub Copilot et Mistral Vibe sont préservés. Aucune donnée n'est estimée en cas d'échec de collecte.</p>
+            </div>
+            <div class="collection-meta">
+              <span class="meta-line">Dernière collecte</span>
+              <span id="overview-collected-at" class="mono meta-strong">—</span>
+            </div>
           </div>
-          <div class="controls">
-            <input id="scan-path" type="text" value="/home" class="input" placeholder="/home">
-            <button id="btn-scan" class="btn-primary">
-              <span class="btn-label">Scanner</span>
-              <span class="spinner hidden" aria-hidden="true"></span>
-            </button>
-          </div>
-        </div>
-        <div id="scan-meta" class="meta-line"></div>
-        <div id="scan-breadcrumb" class="breadcrumb-nav"></div>
-        <table class="data-table">
-          <thead>
-            <tr><th>Entrée</th><th class="right">Éléments</th><th class="right">Taille</th></tr>
-          </thead>
-          <tbody id="scan-body"></tbody>
-        </table>
-      </section>
 
-      <section id="tab-rules" class="panel">
-        <div class="row-between">
-          <div>
-            <h1>Règles de nettoyage</h1>
-            <p class="subtitle">Aucune règle n'est cochée au premier lancement. Cochez manuellement avant simulation.</p>
+          <div id="overview-missing" class="notice notice-warn hidden" role="status">
+            <strong>Sources indisponibles ou non collectées</strong>
+            <ul id="overview-missing-list" class="missing-list"></ul>
           </div>
-          <div class="controls controls-wrap">
-            <input id="rules-search" type="search" class="input" placeholder="Filtrer par cible ou description…">
-            <span id="selected-counter" class="meta-line">0 règle cochée</span>
-            <button id="btn-select-safe" class="btn-secondary">Tout cocher (SÛR)</button>
-            <button id="btn-clear-rules" class="btn-secondary">Tout décocher</button>
-          </div>
-        </div>
-        <div id="rules-container"></div>
-      </section>
 
-      <section id="tab-dryrun" class="panel">
-        <div class="row-between">
-          <div>
-            <h1>Rapport dry-run</h1>
-            <p class="subtitle">Vérification préalable obligatoire : un jeton à usage unique est émis par le worker après chaque simulation.</p>
+          <div id="overview-kpis" class="metrics-row metrics-grid-4">
+            <div class="metric-card" id="kpi-health">
+              <div class="metric-label">Santé générale</div>
+              <div class="metric-value">—</div>
+              <div class="metric-sub">En attente de collecte</div>
+            </div>
+            <div class="metric-card" id="kpi-disk">
+              <div class="metric-label">Espace disque (/)</div>
+              <div class="metric-value">—</div>
+              <div class="metric-sub">—</div>
+            </div>
+            <div class="metric-card" id="kpi-memory">
+              <div class="metric-label">RAM et charge système</div>
+              <div class="metric-value">—</div>
+              <div class="metric-sub">—</div>
+            </div>
+            <div class="metric-card" id="kpi-alerts">
+              <div class="metric-label">Alertes actives</div>
+              <div class="metric-value">—</div>
+              <div class="metric-sub">—</div>
+            </div>
+            <div class="metric-card" id="kpi-anomalies">
+              <div class="metric-label">Anomalies détectées</div>
+              <div class="metric-value">—</div>
+              <div class="metric-sub">—</div>
+            </div>
+            <div class="metric-card" id="kpi-reclaimable">
+              <div class="metric-label">Potentiellement récupérable</div>
+              <div class="metric-value">—</div>
+              <div class="metric-sub">Cibles NETTOYABLE du Top 10</div>
+            </div>
+            <div class="metric-card" id="kpi-snapshot">
+              <div class="metric-label">Dernier snapshot logique</div>
+              <div class="metric-value metric-value-sm">—</div>
+              <div class="metric-sub">—</div>
+            </div>
+            <div class="metric-card" id="kpi-maintenance">
+              <div class="metric-label">Prochaine maintenance</div>
+              <div class="metric-value metric-value-sm">—</div>
+              <div class="metric-sub">—</div>
+            </div>
           </div>
-          <div class="controls">
-            <button id="btn-run-dryrun" class="btn-secondary">
-              <span class="btn-label">Actualiser dry-run</span>
-              <span class="spinner hidden" aria-hidden="true"></span>
-            </button>
-            <button id="btn-apply-real" class="btn-danger" disabled>APPLIQUER</button>
-          </div>
-        </div>
-        <div id="dryrun-summary" class="metrics-row"></div>
-        <table class="data-table">
-          <thead>
-            <tr><th>Décision</th><th>Cible</th><th>Statut</th><th class="right">Estimation</th></tr>
-          </thead>
-          <tbody id="dryrun-body"></tbody>
-        </table>
-      </section>
 
-      <section id="tab-snapshots" class="panel">
-        <div class="row-between">
-          <div>
-            <h1>Snapshots de restauration</h1>
-            <p class="subtitle">Snapshots dpkg créés automatiquement avant chaque application par le worker privilégié.</p>
+          <div class="notice notice-info" role="note">
+            La taille brute affichée ne signifie pas que tout peut être supprimé. Seuls les dossiers marqués
+            <strong>NETTOYABLE</strong> correspondent aux règles actives ; aucune suppression n'est lancée depuis la vue d'ensemble.
           </div>
-          <div class="controls">
-            <button id="btn-refresh-snapshots" class="btn-secondary">Actualiser</button>
-          </div>
-        </div>
-        <div id="snapshots-summary" class="metrics-row"></div>
-        <table class="data-table">
-          <thead>
-            <tr><th>Timestamp</th><th>Version</th><th class="right">Âge</th><th>Badge</th><th>Règles appliquées</th><th>Actions</th></tr>
-          </thead>
-          <tbody id="snapshots-body"></tbody>
-        </table>
-      </section>
 
-      <section id="tab-history" class="panel">
-        <h1>Historique des exécutions</h1>
-        <p class="subtitle">Journal persisté par le worker privilégié (<code>/var/log/deb-slim.log</code> et <code>deb-slim-history.jsonl</code>).</p>
-        <table class="data-table">
-          <thead>
-            <tr><th>Horodatage</th><th>Mode</th><th class="right">Sélection</th><th class="right">Traités</th><th class="right">Ignorés</th><th class="right">Volume</th></tr>
-          </thead>
-          <tbody id="history-body"></tbody>
-        </table>
-      </section>
+          <div class="section-header">
+            <h2>Volume des dossiers analysés (Top 10 /home/*)</h2>
+            <p id="home-summary" class="meta-line">En attente de l'analyse /home…</p>
+          </div>
+          <div id="home-summary-cards" class="metrics-row metrics-grid-4"></div>
 
-      <section id="tab-config" class="panel">
-        <div class="row-between">
-          <div>
-            <h1>Configuration (rules.yaml — lecture seule)</h1>
-            <p class="subtitle">L'édition depuis l'interface web est désactivée par sécurité. Modifiez le fichier via <code>sudo</code> sur la VM.</p>
+          <div class="inline-legend" aria-label="Légende des statuts">
+            <span class="status-text status-safe">NETTOYABLE</span><span class="meta-line">· Cible ou parent d'une cible de nettoyage</span>
+            <span class="status-text status-danger">PROTÉGÉ</span><span class="meta-line">· Préservé par les règles immuables</span>
+            <span class="status-text status-warn">NEUTRE</span><span class="meta-line">· À analyser, non classé</span>
           </div>
-          <div class="controls">
-            <span class="protection-badge protection-protected">Lecture seule</span>
-            <button id="btn-reload-yaml" class="btn-secondary">Recharger</button>
+
+          <div class="table-wrap">
+            <table class="data-table dashboard-table">
+              <thead>
+                <tr>
+                  <th>Chemin</th>
+                  <th>Utilisateur</th>
+                  <th class="right">Éléments</th>
+                  <th class="right">Taille</th>
+                  <th>Statut</th>
+                </tr>
+              </thead>
+              <tbody id="top-home-body">
+                <tr><td colspan="5" class="empty-cell">Aucune collecte effectuée.</td></tr>
+              </tbody>
+            </table>
           </div>
-        </div>
-        <div class="config-meta">
-          <span id="yaml-path" class="mono meta-line">{{ rules_path }}</span>
-          <span id="yaml-sha" class="mono meta-line">sha256: {{ rules_sha256 }}</span>
-          <span id="yaml-lines" class="mono meta-line">0 ligne</span>
-        </div>
-        <textarea id="yaml-editor" class="yaml-editor" spellcheck="false" readonly aria-label="Inspection lecture seule de rules.yaml"></textarea>
-        <p class="meta-line" style="margin-top: 8px;">
-          Sécurité : les protections système et GNOME sont fusionnées de manière immuable par <code>deb-slim-worker</code> à chaque opération.
-        </p>
-      </section>
-    </main>
+        </section>
+
+        <!-- 2. DIAGNOSTIC SYSTÈME -->
+        <section id="tab-diagnostics" class="panel" aria-labelledby="title-diagnostics">
+          <div class="row-between">
+            <div>
+              <h1 id="title-diagnostics">Diagnostic système</h1>
+              <p class="subtitle">Collecte strictement en lecture seule via <code class="mono">deb-slim-worker</code>. Les journaux bruts et secrets sont masqués automatiquement.</p>
+            </div>
+            <div class="controls controls-wrap">
+              <button id="btn-diag-run" type="button" class="btn-primary">
+                <span class="btn-label">Lancer l'analyse</span>
+                <span class="spinner hidden" aria-hidden="true"></span>
+              </button>
+              <button id="btn-diag-history" type="button" class="btn-secondary">Historique</button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div id="diag-status-filters" class="segmented" role="group" aria-label="Filtrer par statut">
+              <button type="button" class="seg-btn active" data-diag-status="ALL">Tous</button>
+              <button type="button" class="seg-btn" data-diag-status="FAIL">Échecs</button>
+              <button type="button" class="seg-btn" data-diag-status="WARNING">Alertes</button>
+              <button type="button" class="seg-btn" data-diag-status="OK">OK</button>
+              <button type="button" class="seg-btn" data-diag-status="UNKNOWN">Inconnus</button>
+            </div>
+            <span id="diag-collected-at" class="meta-line mono">Non collecté</span>
+          </div>
+
+          <div id="diag-summary" class="metrics-row metrics-grid-4"></div>
+
+          <div class="split-layout">
+            <div id="diag-modules-list" class="diag-list">
+              <div class="empty-card">Cliquez sur « Lancer l'analyse » pour collecter les 9 modules de diagnostic en lecture seule.</div>
+            </div>
+            <aside id="diag-detail-panel" class="detail-panel" aria-label="Détail du contrôle sélectionné">
+              <h2>Détail du contrôle</h2>
+              <p class="meta-line">Sélectionnez un contrôle dans la liste pour afficher ses mesures et recommandations.</p>
+            </aside>
+          </div>
+
+          <div id="diag-history-wrap" class="section-block hidden">
+            <h2>Historique des diagnostics</h2>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Date</th><th>Canal</th><th>Statut</th><th class="right">Alertes</th><th class="right">Erreurs</th><th class="right">Durée</th></tr>
+                </thead>
+                <tbody id="diag-history-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. STOCKAGE ET NETTOYAGE -->
+        <section id="tab-storage" class="panel" aria-labelledby="title-storage">
+          <div class="row-between">
+            <div>
+              <h1 id="title-storage">Stockage et nettoyage</h1>
+              <p class="subtitle">Parcours obligatoire en 3 étapes : exploration en lecture seule, sélection manuelle des règles, puis simulation (dry-run) avant confirmation.</p>
+            </div>
+            <div class="segmented" role="tablist" aria-label="Sous-vues stockage">
+              <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-storage-subtab="scan">Explorateur disque</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-storage-subtab="rules">Règles</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-storage-subtab="dryrun">Simulation &amp; application</button>
+            </div>
+          </div>
+
+          <div id="storage-sub-scan" class="subpanel active">
+            <div class="toolbar-row">
+              <div class="controls controls-wrap">
+                <label for="scan-path" class="meta-line">Racine autorisée</label>
+                <input id="scan-path" type="text" value="/home" class="input" placeholder="/home">
+                <button id="btn-scan" type="button" class="btn-primary">
+                  <span class="btn-label">Scanner</span>
+                  <span class="spinner hidden" aria-hidden="true"></span>
+                </button>
+              </div>
+              <div id="scan-meta" class="meta-line">Racines autorisées : <code class="mono">/home</code>, <code class="mono">/usr</code>, <code class="mono">/var</code>, <code class="mono">/opt</code></div>
+            </div>
+            <div id="scan-breadcrumb" class="breadcrumb-nav"></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Entrée</th><th class="right">Éléments</th><th class="right">Taille</th></tr>
+                </thead>
+                <tbody id="scan-body">
+                  <tr><td colspan="3" class="empty-cell">Lancez un scan pour explorer les sous-dossiers.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="storage-sub-rules" class="subpanel">
+            <div class="toolbar-row">
+              <div class="controls controls-wrap">
+                <input id="rules-search" type="search" class="input" placeholder="Filtrer par cible ou description…">
+                <span id="selected-counter" class="meta-line">0 règle(s) cochée(s)</span>
+              </div>
+              <div class="controls controls-wrap">
+                <button id="btn-select-safe" type="button" class="btn-secondary">Tout cocher (SÛR)</button>
+                <button id="btn-clear-rules" type="button" class="btn-secondary">Tout décocher</button>
+              </div>
+            </div>
+            <div id="rules-container"></div>
+          </div>
+
+          <div id="storage-sub-dryrun" class="subpanel">
+            <div class="toolbar-row">
+              <p class="meta-line">Un jeton HMAC à usage unique est émis par le worker après chaque simulation valide.</p>
+              <div class="controls">
+                <button id="btn-run-dryrun" type="button" class="btn-secondary">
+                  <span class="btn-label">Actualiser dry-run</span>
+                  <span class="spinner hidden" aria-hidden="true"></span>
+                </button>
+                <button id="btn-apply-real" type="button" class="btn-danger" disabled>APPLIQUER</button>
+              </div>
+            </div>
+            <div id="dryrun-summary" class="metrics-row metrics-grid-4"></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Décision</th><th>Cible</th><th>Statut</th><th class="right">Estimation</th></tr>
+                </thead>
+                <tbody id="dryrun-body">
+                  <tr><td colspan="4" class="empty-cell">Aucune simulation effectuée.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. GESTION DES PAQUETS -->
+        <section id="tab-packages" class="panel" aria-labelledby="title-packages">
+          <div class="row-between">
+            <div>
+              <h1 id="title-packages">Gestion des paquets</h1>
+              <p class="subtitle">Inspection en lecture seule des méta-paquets GNOME/KDE, des règles bloquées et de l'état APT / noyau.</p>
+            </div>
+            <button id="btn-refresh-packages" type="button" class="btn-secondary">Actualiser</button>
+          </div>
+
+          <div id="packages-summary" class="metrics-row metrics-grid-3"></div>
+
+          <h2>Méta-paquets détectés</h2>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Paquet</th><th>Version installée</th><th>Impact</th></tr>
+              </thead>
+              <tbody id="packages-meta-body">
+                <tr><td colspan="3" class="empty-cell">Chargement…</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2>Règles APT bloquées pour protéger le bureau</h2>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Paquet ciblé</th><th>Bloqué par</th></tr>
+              </thead>
+              <tbody id="packages-blocked-body">
+                <tr><td colspan="2" class="empty-cell">Aucune règle APT bloquée.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h2>Contrôles APT et noyau (lecture seule)</h2>
+          <div id="packages-diag-checks" class="diag-list">
+            <div class="empty-card">Cliquez sur « Actualiser » ou lancez un diagnostic pour inspecter APT et les noyaux installés.</div>
+          </div>
+        </section>
+
+        <!-- 5. SÉCURITÉ ET PROTECTIONS -->
+        <section id="tab-security" class="panel" aria-labelledby="title-security">
+          <div class="row-between">
+            <div>
+              <h1 id="title-security">Sécurité et protections</h1>
+              <p class="subtitle">Modèle de séparation stricte entre l'interface web non privilégiée, le worker root et les tâches planifiées.</p>
+            </div>
+            <span id="security-collected-at" class="meta-line mono">—</span>
+          </div>
+
+          <div id="security-summary" class="metrics-row metrics-grid-3"></div>
+
+          <h2>Séparation des privilèges</h2>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Composant</th><th>Rôle</th><th>Modification système</th></tr>
+              </thead>
+              <tbody id="security-model-body"></tbody>
+            </table>
+          </div>
+
+          <div class="toolbar-row section-block">
+            <h2 class="no-margin">Protections immuables</h2>
+            <input id="security-filter" type="search" class="input" placeholder="Filtrer un chemin ou un paquet…">
+          </div>
+
+          <div class="two-col">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>Chemins protégés</th></tr></thead>
+                <tbody id="security-paths-body"></tbody>
+              </table>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>Paquets protégés (fusion immuable)</th></tr></thead>
+                <tbody id="security-pkgs-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. SNAPSHOTS ET RESTAURATION -->
+        <section id="tab-snapshots" class="panel" aria-labelledby="title-snapshots">
+          <div class="row-between">
+            <div>
+              <h1 id="title-snapshots">Snapshots et restauration</h1>
+              <p class="subtitle">Les snapshots logiques <code class="mono">dpkg</code> et les fournisseurs système natifs (Btrfs/LVM) sont strictement séparés.</p>
+            </div>
+            <button id="btn-refresh-snapshots" type="button" class="btn-secondary">Actualiser</button>
+          </div>
+
+          <div class="notice notice-warn" role="note">
+            <strong>Limite de récupération :</strong> un snapshot logique <code class="mono">dpkg</code> enregistre la liste des paquets et certaines configurations explicitement sélectionnées — il ne permet <strong>pas</strong> une restauration intégrale du système (<code class="mono">full_system_restore_capable: false</code>).
+          </div>
+
+          <h2>Snapshots logiques dpkg (v2 / v1)</h2>
+          <div id="snapshots-summary" class="metrics-row metrics-grid-3"></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Timestamp</th><th>Format</th><th>Version</th><th class="right">Âge</th><th>État</th><th>Règles appliquées</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="snapshots-body">
+                <tr><td colspan="7" class="empty-cell">Chargement…</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div id="snapshot-verify-result" class="detail-panel section-block hidden" role="status"></div>
+
+          <div class="section-block">
+            <h2>Comparaison de snapshots logiques</h2>
+            <p class="meta-line">Compare les paquets, sélections manual/auto/hold, empreintes de configurations (sans contenu) et métadonnées.</p>
+            <div class="toolbar-row compare-bar">
+              <div class="controls controls-wrap">
+                <label for="snap-compare-base" class="meta-line">Référence</label>
+                <select id="snap-compare-base" class="input input-compact" aria-label="Snapshot de référence"></select>
+                <label for="snap-compare-target" class="meta-line">Cible</label>
+                <select id="snap-compare-target" class="input input-compact" aria-label="Snapshot cible"></select>
+                <button id="btn-compare-snapshots" type="button" class="btn-secondary">Comparer</button>
+              </div>
+            </div>
+            <div id="snap-compare-result" class="empty-card">Sélectionnez deux snapshots puis cliquez sur « Comparer ».</div>
+          </div>
+
+          <div class="section-block">
+            <h2>Fournisseurs natifs système (Btrfs / LVM) — séparés de dpkg</h2>
+            <p class="meta-line">Désactivés par défaut (<code class="mono">EXPERIMENTAL_DISABLED</code>). Aucun partitionnement n'est jamais modifié automatiquement.</p>
+            <div id="native-providers-grid" class="provider-grid">
+              <div class="empty-card">Chargement de l'état des fournisseurs natifs…</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 7. MAINTENANCE PLANIFIÉE -->
+        <section id="tab-maintenance" class="panel" aria-labelledby="title-maintenance">
+          <div class="row-between">
+            <div>
+              <h1 id="title-maintenance">Maintenance planifiée</h1>
+              <p class="subtitle">Supervision des timers <code class="mono">systemd</code> (L5.2) et des alertes locales avec anti-répétition (L5.3). Pilotage exclusivement en CLI.</p>
+            </div>
+            <span id="maintenance-collected-at" class="meta-line mono">—</span>
+          </div>
+
+          <div id="maintenance-summary" class="metrics-row metrics-grid-4"></div>
+
+          <div class="notice notice-info" role="note">
+            <strong>Sécurité nettoyage planifié :</strong> la tâche <code class="mono">cache-clean</code> reste désactivée par défaut et requiert un triple verrou CLI (<code class="mono">root</code>, confirmation explicite et fichier témoin). L'interface web ne permet pas de contourner ce verrou.
+          </div>
+
+          <h2>Alertes locales actives</h2>
+          <div id="maintenance-alerts-list" class="diag-list">
+            <div class="empty-card">Chargement des alertes actives…</div>
+          </div>
+
+          <h2>Tâches systemd configurées</h2>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Tâche</th><th>Type</th><th>Calendrier</th><th>Utilisateur</th><th>État</th><th>Dernière exécution</th><th>Action</th></tr>
+              </thead>
+              <tbody id="maintenance-tasks-body">
+                <tr><td colspan="7" class="empty-cell">Chargement…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 8. HISTORIQUE ET RAPPORTS -->
+        <section id="tab-history" class="panel" aria-labelledby="title-history">
+          <div class="row-between">
+            <div>
+              <h1 id="title-history">Historique et rapports</h1>
+              <p class="subtitle">Suivi des opérations manuelles, des exécutions planifiées et export local JSON sans données personnelles ni journaux bruts.</p>
+            </div>
+            <div class="segmented" role="tablist" aria-label="Sous-vues historique">
+              <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-history-subtab="manual">Exécutions manuelles</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-history-subtab="scheduled">Maintenance planifiée</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-history-subtab="export">Export local</button>
+            </div>
+          </div>
+
+          <div id="history-sub-manual" class="subpanel active">
+            <div class="toolbar-row">
+              <div class="controls controls-wrap">
+                <label for="hist-filter-mode" class="meta-line">Mode</label>
+                <select id="hist-filter-mode" class="input input-compact">
+                  <option value="">Tous</option>
+                  <option value="DRY_RUN">DRY_RUN</option>
+                  <option value="APPLY">APPLY</option>
+                  <option value="RESTORE">RESTORE</option>
+                </select>
+                <input id="hist-filter-search" type="search" class="input input-compact" placeholder="Rechercher…" maxlength="64">
+                <button id="btn-hist-filter" type="button" class="btn-secondary">Filtrer</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Horodatage</th><th>Mode</th><th class="right">Sélection</th><th class="right">Traités</th><th class="right">Ignorés</th><th class="right">Volume mesuré</th></tr>
+                </thead>
+                <tbody id="history-body">
+                  <tr><td colspan="6" class="empty-cell">Chargement…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="history-sub-scheduled" class="subpanel">
+            <div class="toolbar-row">
+              <h2 class="no-margin">Exécutions planifiées récentes</h2>
+              <div class="controls controls-wrap">
+                <input id="mhist-filter-task" type="text" class="input input-compact" placeholder="ID tâche (ex: daily-diag)" maxlength="64">
+                <select id="mhist-filter-status" class="input input-compact" aria-label="Filtrer par statut">
+                  <option value="">Tous statuts</option>
+                  <option value="OK">OK</option>
+                  <option value="WARNING">WARNING</option>
+                  <option value="ERROR">ERROR</option>
+                  <option value="DEFERRED">DEFERRED</option>
+                  <option value="BLOCKED">BLOCKED</option>
+                </select>
+                <button id="btn-mhist-filter" type="button" class="btn-secondary">Filtrer</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Date</th><th>Tâche</th><th>Statut</th><th class="right">Code</th><th class="right">Durée</th><th>Détail</th></tr>
+                </thead>
+                <tbody id="maintenance-runs-body">
+                  <tr><td colspan="6" class="empty-cell">Chargement…</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h2>Notifications locales émises</h2>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Date</th><th>Sévérité</th><th>Déclencheur</th><th>Message</th></tr>
+                </thead>
+                <tbody id="maintenance-notifs-body">
+                  <tr><td colspan="4" class="empty-cell">Chargement…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="history-sub-export" class="subpanel">
+            <div class="export-card">
+              <h2>Exporter un rapport structuré (JSON / HTML)</h2>
+              <p class="subtitle">Généré par le serveur à partir des diagnostics, alertes, exécutions et snapshots (sans secrets ni données personnelles). Le fichier HTML est échappé et téléchargé localement.</p>
+              <div class="controls controls-wrap">
+                <button id="btn-export-report-json" type="button" class="btn-primary">Exporter JSON (rapport)</button>
+                <button id="btn-export-report-html" type="button" class="btn-secondary">Exporter HTML (rapport)</button>
+                <button id="btn-export-json" type="button" class="btn-secondary">Synthèse session JSON</button>
+              </div>
+              <p id="export-meta" class="meta-line section-note">Aucun secret ni contenu brut de fichier n'est inclus.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 9. CONFIGURATION -->
+        <section id="tab-config" class="panel" aria-labelledby="title-config">
+          <div class="row-between">
+            <div>
+              <h1 id="title-config">Configuration</h1>
+              <p class="subtitle">Inspection strictement en lecture seule de <code class="mono">rules.yaml</code>. L'édition se fait exclusivement via <code class="mono">sudo</code> sur la machine hôte.</p>
+            </div>
+            <div class="controls">
+              <span class="status-text status-danger">Lecture seule</span>
+              <button id="btn-reload-yaml" type="button" class="btn-secondary">Recharger</button>
+            </div>
+          </div>
+
+          <div id="config-env-cards" class="metrics-row metrics-grid-3">
+            <div class="metric-card">
+              <div class="metric-label">Environnement</div>
+              <div class="metric-value metric-value-sm">{{ os_version }}</div>
+              <div class="metric-sub">deb-slim v{{ version }}</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Édition web</div>
+              <div class="metric-value metric-value-sm status-danger">Désactivée (403)</div>
+              <div class="metric-sub">Protection immuable côté worker</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Fournisseurs natifs</div>
+              <div id="config-providers-state" class="metric-value metric-value-sm">—</div>
+              <div class="metric-sub">Btrfs / LVM séparés de dpkg</div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <h2>Profil de nettoyage et politique de rétention</h2>
+            <p class="meta-line">Paramètres validés côté serveur et préservés lors des mises à jour. Portée mono-machine locale uniquement.</p>
+            <form id="admin-settings-form" class="settings-card">
+              <div class="form-grid">
+                <label class="field">
+                  <span class="meta-line">Profil de nettoyage</span>
+                  <select id="cfg-profile" class="input">
+                    <option value="PRUDENT">PRUDENT (défaut)</option>
+                    <option value="ÉQUILIBRÉ">ÉQUILIBRÉ</option>
+                    <option value="AVANCÉ">AVANCÉ</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="meta-line">Rétention snapshots (7–365 jours)</span>
+                  <input id="cfg-retention-days" type="number" min="7" max="365" class="input" required>
+                </label>
+                <label class="field">
+                  <span class="meta-line">Snapshots sains minimum (1–20)</span>
+                  <input id="cfg-min-keep" type="number" min="1" max="20" class="input" required>
+                </label>
+                <label class="field">
+                  <span class="meta-line">Quota max snapshots en Mio (optionnel)</span>
+                  <input id="cfg-max-total-mb" type="number" min="64" max="102400" class="input" placeholder="Sans limite">
+                </label>
+                <label class="field">
+                  <span class="meta-line">Limite historique diagnostic (20–500)</span>
+                  <input id="cfg-diag-limit" type="number" min="20" max="500" class="input" required>
+                </label>
+              </div>
+              <div class="controls controls-wrap section-note">
+                <button id="btn-save-settings" type="submit" class="btn-primary">Enregistrer</button>
+                <span id="cfg-settings-status" class="meta-line">—</span>
+              </div>
+            </form>
+          </div>
+
+          <div class="two-col section-block">
+            <div>
+              <h2>État des services systemd</h2>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>Service</th><th>Actif</th><th>Activation</th></tr></thead>
+                  <tbody id="admin-services-body">
+                    <tr><td colspan="3" class="empty-cell">Chargement…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div>
+              <h2>Autorisations des actions</h2>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>Action</th><th>Autorisation requise</th></tr></thead>
+                  <tbody id="admin-permissions-body">
+                    <tr><td colspan="2" class="empty-cell">Chargement…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <h2>Fichier rules.yaml (lecture seule)</h2>
+            <div class="config-meta">
+              <span id="yaml-path" class="mono meta-line">{{ rules_path }}</span>
+              <span id="yaml-sha" class="mono meta-line">sha256: {{ rules_sha256 }}</span>
+              <span id="yaml-lines" class="mono meta-line">0 ligne(s)</span>
+            </div>
+            <textarea id="yaml-editor" class="yaml-editor" spellcheck="false" readonly aria-label="Inspection lecture seule de rules.yaml"></textarea>
+            <p class="meta-line section-note">
+              Les protections système et GNOME sont fusionnées de manière immuable par <code class="mono">deb-slim-worker</code> à chaque opération.
+            </p>
+          </div>
+        </section>
+      </main>
+    </div>
   </div>
 
   <!-- Modale de confirmation en 2 étapes pour APPLIQUER -->
   <div id="apply-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="apply-modal-title">
     <div class="modal-card">
-      <h2 id="apply-modal-title" style="margin-top: 0;">Confirmer l'exécution réelle</h2>
-      <p class="subtitle" style="margin-bottom: 12px;">
+      <h2 id="apply-modal-title" class="modal-heading">Confirmer l'exécution réelle</h2>
+      <p class="subtitle modal-desc">
         Vérifiez les règles ci-dessous. Le jeton de simulation sera consommé de façon unique et un snapshot préalable sera créé.
       </p>
       <div id="apply-modal-list" class="modal-summary"></div>
@@ -221,8 +709,8 @@
         <span>Je comprends que cette action est irréversible</span>
       </label>
       <div class="modal-actions">
-        <button id="btn-modal-cancel" class="btn-secondary">Annuler</button>
-        <button id="btn-modal-confirm" class="btn-danger" disabled>APPLIQUER</button>
+        <button id="btn-modal-cancel" type="button" class="btn-secondary">Annuler</button>
+        <button id="btn-modal-confirm" type="button" class="btn-danger" disabled>APPLIQUER</button>
       </div>
     </div>
   </div>
@@ -230,19 +718,19 @@
   <!-- Modale de confirmation en 2 étapes pour RESTAURER un snapshot -->
   <div id="restore-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="restore-modal-title">
     <div class="modal-card">
-      <h2 id="restore-modal-title" style="margin-top: 0;">Confirmer la restauration</h2>
-      <p id="restore-modal-reason" class="subtitle" style="margin-bottom: 12px;"></p>
+      <h2 id="restore-modal-title" class="modal-heading">Confirmer la restauration logique</h2>
+      <p id="restore-modal-reason" class="subtitle modal-desc"></p>
       <div id="restore-modal-list" class="modal-summary"></div>
-      <p class="meta-line" style="margin-bottom: 12px;">
-        Limites : les marques <code>apt-mark manual/auto</code> et les versions exactes ne sont pas réappliquées automatiquement.
+      <p class="meta-line modal-note">
+        Limites : seule la liste de paquets dpkg est réinstallée automatiquement. Ce n'est pas une restauration intégrale du système.
       </p>
       <label class="modal-check">
         <input type="checkbox" id="restore-confirm-check">
         <span>Je confirme la réinstallation de ces paquets</span>
       </label>
       <div class="modal-actions">
-        <button id="btn-restore-cancel" class="btn-secondary">Annuler</button>
-        <button id="btn-restore-confirm" class="btn-danger" disabled>RESTAURER</button>
+        <button id="btn-restore-cancel" type="button" class="btn-secondary">Annuler</button>
+        <button id="btn-restore-confirm" type="button" class="btn-danger" disabled>RESTAURER</button>
       </div>
     </div>
   </div>

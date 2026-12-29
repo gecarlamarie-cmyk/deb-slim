@@ -41,6 +41,16 @@ from deb_slim.snapshot import (
     list_snapshots,
     verify_snapshot,
 )
+from deb_slim.maintenance import (
+    AlertManager,
+    MaintenanceEngine,
+    build_maintenance_report,
+    export_report_html,
+    export_report_json,
+    render_service_unit,
+    render_timer_unit,
+)
+from deb_slim.snapshot_providers import probe_all_providers
 from deb_slim.version import VERSION, format_version_banner, resolve_rules_path, rules_checksum
 from scanner.disk_scanner import format_bytes, get_disk_usage, scan_directory
 
@@ -264,7 +274,25 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
                 print(f"  AVERT. : {warn}")
         return 0 if report["valid"] else 1
 
-    print("Sous-commande snapshot attendue : create, list ou verify.", file=sys.stderr)
+    if action == "providers":
+        report = probe_all_providers()
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            print("=== Fournisseurs de snapshots natifs système (lecture seule) ===")
+            print("Séparé des snapshots logiques dpkg (tous désactivés par défaut).")
+            for pid, info in (report.get("providers") or {}).items():
+                print(
+                    f"\n[{pid.upper()}] statut={info.get('status')} | "
+                    f"activé={'oui' if info.get('enabled') else 'non'} | "
+                    f"testé en direct={'oui' if info.get('live_tested') else 'non'}"
+                )
+                print(f"  {info.get('reason')}")
+                for warn in info.get("warnings") or []:
+                    print(f"  AVERT. : {warn}")
+        return 0
+
+    print("Sous-commande snapshot attendue : create, list, verify ou providers.", file=sys.stderr)
     return 2
 
 
@@ -645,6 +673,238 @@ def _cmd_recommend(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_maintenance(args: argparse.Namespace) -> int:
+    """Gère les tâches de maintenance programmée L5.2 (timers systemd)."""
+    action = getattr(args, "maintenance_action", None)
+    state_dir = getattr(args, "state_dir", None)
+    as_json = bool(getattr(args, "json", False))
+    engine = MaintenanceEngine(state_dir=state_dir, rules_path=args.rules)
+
+    if action == "list":
+        tasks = engine.list_tasks()
+        if as_json:
+            print(json.dumps({"tasks": tasks, "count": len(tasks)}, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Tâches de maintenance ({len(tasks)}) :")
+        print(f"{'ID':<20} {'TYPE':<11} {'ACTIVÉE':<8} {'PLANIFICATION':<20} {'DERNIER STATUT':<18} NOM")
+        print("-" * 100)
+        for t in tasks:
+            enabled_txt = "oui" if t["enabled"] else "non"
+            paused_suffix = " [PAUSE]" if t.get("paused") else ""
+            last_st = str(t.get("last_status") or "—") + paused_suffix
+            print(
+                f"{t['id']:<20} {t['kind']:<11} {enabled_txt:<8} "
+                f"{t['on_calendar']:<20} {last_st:<18} {t['name']}"
+            )
+        return 0
+
+    if action == "status":
+        target = getattr(args, "task_id", None)
+        try:
+            payload = engine.task_status(target)
+        except KeyError as exc:
+            print(f"ERREUR : {exc}", file=sys.stderr)
+            return 2
+        if as_json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
+        if target is None:
+            print(
+                f"État maintenance : {payload['tasks_count']} tâche(s) | "
+                f"{payload['enabled_count']} activée(s) | {payload['paused_count']} en pause"
+            )
+            for t in payload["tasks"]:
+                print(
+                    f"  - {t['id']} [{t['kind']}] activée={'oui' if t['enabled'] else 'non'} | "
+                    f"dernier={t.get('last_status') or '—'} | échecs={t.get('consecutive_failures', 0)}"
+                )
+        else:
+            task = payload["task"]
+            st = payload["state"]
+            print(f"Tâche : {task['id']} ({task['kind']}) — {task['name']}")
+            print(
+                f"Activée : {'oui' if task['enabled'] else 'non'} | "
+                f"En pause : {'oui' if st.get('paused') else 'non'} | "
+                f"Échecs consécutifs : {st.get('consecutive_failures', 0)}"
+            )
+            print(f"Planification : {task['schedule']['on_calendar']} (+{task['schedule']['randomized_delay_sec']})")
+            print(f"Dernier statut : {st.get('last_status') or '—'} ({st.get('last_run_at') or 'jamais'})")
+            if st.get("last_skipped_reason"):
+                print(f"Motif report/blocage : {st['last_skipped_reason']}")
+        return 0
+
+    if action == "run":
+        execute = bool(getattr(args, "execute", False))
+        dry_run_flag = bool(getattr(args, "dry_run", False))
+        scheduled = bool(getattr(args, "scheduled", False))
+        if execute and dry_run_flag:
+            print("ERREUR : --execute et --dry-run sont mutuellement exclusifs.", file=sys.stderr)
+            return 2
+        dry_run_opt: bool | None
+        if execute:
+            dry_run_opt = False
+        elif dry_run_flag:
+            dry_run_opt = True
+        else:
+            # Pour scheduled, laisse le moteur appliquer dry_run_only_by_default.
+            dry_run_opt = None if scheduled else True
+
+        result = engine.run_task(
+            args.task_id,
+            dry_run=dry_run_opt,
+            confirm=bool(getattr(args, "confirm", False)),
+            scheduled=scheduled,
+            trigger=str(getattr(args, "trigger", "manual") or "manual"),
+            reset_breaker=bool(getattr(args, "reset_breaker", False)),
+        )
+        if as_json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"[{result.get('status')}] tâche={result.get('task_id')} | "
+                f"code={result.get('exit_code')} | run={result.get('run_id')}"
+            )
+            if result.get("skipped_reason"):
+                print(f"  Motif : {result['skipped_reason']}")
+            if result.get("error"):
+                print(f"  Erreur : {result['error']}", file=sys.stderr)
+        return int(result.get("exit_code", 1))
+
+    if action == "enable":
+        try:
+            res = engine.enable_task(
+                args.task_id,
+                confirm=bool(getattr(args, "confirm", False)),
+                apply_systemd=bool(getattr(args, "systemd", False)),
+            )
+        except (KeyError, ValueError) as exc:
+            print(f"ERREUR : {exc}", file=sys.stderr)
+            return 2
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            if res["ok"]:
+                print(f"Tâche '{args.task_id}' activée ({res['kind']}).")
+            else:
+                print(f"REFUSÉ [{res['status']}] : {res['reason']}", file=sys.stderr)
+        return int(res.get("exit_code", 0 if res["ok"] else 3))
+
+    if action == "disable":
+        try:
+            res = engine.disable_task(
+                args.task_id,
+                apply_systemd=bool(getattr(args, "systemd", False)),
+            )
+        except KeyError as exc:
+            print(f"ERREUR : {exc}", file=sys.stderr)
+            return 2
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Tâche '{args.task_id}' désactivée.")
+        return 0
+
+    if action == "history":
+        rows = engine.store.load_runs(
+            task_id=getattr(args, "task", None),
+            limit=int(getattr(args, "limit", 50)),
+        )
+        if as_json:
+            print(json.dumps({"runs": rows, "count": len(rows)}, indent=2, ensure_ascii=False))
+        else:
+            for r in rows:
+                print(
+                    f"{r.get('timestamp', '')}  {r.get('task_id', ''):<18} "
+                    f"{r.get('status', ''):<22} exit={r.get('exit_code')} ({r.get('duration_ms', 0)} ms)"
+                )
+        return 0
+
+    if action == "render-units":
+        tasks = engine.store.load_tasks()
+        targets = [tasks[args.task]] if args.task else [tasks[k] for k in sorted(tasks)]
+        out_dir = Path(args.output_dir) if args.output_dir else None
+        rendered: list[str] = []
+        for spec in targets:
+            svc = render_service_unit(spec, state_dir=engine.store.state_dir)
+            tmr = render_timer_unit(spec)
+            if out_dir is not None:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                svc_p = out_dir / f"{spec.unit_name}.service"
+                tmr_p = out_dir / f"{spec.unit_name}.timer"
+                svc_p.write_text(svc, encoding="utf-8")
+                tmr_p.write_text(tmr, encoding="utf-8")
+                rendered.extend([str(svc_p), str(tmr_p)])
+            else:
+                print(f"# === {spec.unit_name}.service ===")
+                print(svc)
+                print(f"# === {spec.unit_name}.timer ===")
+                print(tmr)
+        if out_dir is not None:
+            print(json.dumps({"written": rendered}, indent=2, ensure_ascii=False) if as_json else f"{len(rendered)} unité(s) écrite(s) dans {out_dir}")
+        return 0
+
+    if action == "alerts":
+        mgr = AlertManager(state_dir=engine.store.state_dir)
+        if getattr(args, "evaluate", False):
+            mounts_data = []
+            for mp in ("/", "/var", "/boot", "/boot/efi", "/home"):
+                if Path(mp).exists():
+                    try:
+                        st = os.statvfs(mp)
+                        total = int(st.f_blocks) * int(st.f_frsize)
+                        avail = int(st.f_bavail) * int(st.f_frsize)
+                        free_pct = round((avail / total) * 100.0, 2) if total > 0 else 0.0
+                        ifiles = int(getattr(st, "f_files", 0))
+                        ifavail = int(getattr(st, "f_favail", 0))
+                        inode_pct = round(((ifiles - ifavail) / ifiles) * 100.0, 2) if ifiles > 0 else 0.0
+                        mounts_data.append({"mountpoint": mp, "free_percent": free_pct, "inode_percent": inode_pct})
+                    except OSError:
+                        pass
+            res = mgr.evaluate(
+                mounts=mounts_data,
+                scheduled_runs=engine.store.load_runs(limit=50),
+                snapshots=list_snapshots(include_invalid=True),
+            )
+        else:
+            active = mgr.load_active_alerts()
+            res = {"alerts_count": len(active), "active": active}
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Alertes actives : {res.get('alerts_count', 0)}")
+        return 0
+
+    if action == "report":
+        mgr = AlertManager(state_dir=engine.store.state_dir)
+        active = [
+            {"trigger": v.get("trigger"), "severity": v.get("severity"), "title": v.get("title"), "message": v.get("message")}
+            for v in mgr.load_active_alerts().values()
+            if isinstance(v, dict)
+        ]
+        report = build_maintenance_report(
+            alerts=active,
+            scheduled_runs=engine.store.load_runs(limit=200),
+            snapshots=list_snapshots(include_invalid=True),
+        )
+        fmt = str(getattr(args, "format", "both") or "both")
+        out_base = Path(args.output) if getattr(args, "output", None) else (engine.store.reports_dir / f"maintenance-{report['period']}")
+        written: list[str] = []
+        if fmt in ("json", "both"):
+            json_target = out_base if out_base.suffix == ".json" else out_base.with_suffix(".json")
+            written.append(str(export_report_json(report, json_target)))
+        if fmt in ("html", "both"):
+            html_target = out_base if out_base.suffix == ".html" else out_base.with_suffix(".html")
+            written.append(str(export_report_html(report, html_target)))
+        if as_json:
+            print(json.dumps({"written": written, "report": report}, indent=2, ensure_ascii=False))
+        else:
+            print(f"Rapport généré ({report['overall_status']}) : {', '.join(written)}")
+        return 0
+
+    print("Sous-commande maintenance attendue : list, status, run, enable, disable, history, alerts, report ou render-units.", file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="deb-slim",
@@ -711,6 +971,12 @@ def main(argv: list[str] | None = None) -> int:
     snap_verify_p.add_argument("--strict", action="store_true", help="Considérer les fichiers inattendus comme erreur")
     snap_verify_p.add_argument("--snapshot-dir", type=Path, default=None, help="Répertoire de snapshots")
     snap_verify_p.add_argument("--json", action="store_true", help="Sortie JSON")
+
+    snap_providers_p = snap_sub.add_parser(
+        "providers",
+        help="Détecter les fournisseurs natifs système (Btrfs/LVM, lecture seule, désactivés par défaut)",
+    )
+    snap_providers_p.add_argument("--json", action="store_true", help="Sortie JSON")
     snap_p.set_defaults(func=_cmd_snapshot)
 
     restore_p = sub.add_parser("restore", help="Restauration contrôlée (plan, verify, apply) — simulation par défaut")
@@ -779,6 +1045,71 @@ def main(argv: list[str] | None = None) -> int:
     rec_p.add_argument("--json", action="store_true", help="Sortie JSON structurée")
     rec_p.set_defaults(func=_cmd_recommend)
 
+    maint_p = sub.add_parser(
+        "maintenance",
+        help="Gérer la maintenance programmée L5.2 (timers systemd, diagnostic & nettoyage opt-in)",
+    )
+    maint_sub = maint_p.add_subparsers(dest="maintenance_action")
+
+    for sub_name, sub_help in (
+        ("list", "Lister les tâches de maintenance et leurs timers"),
+        ("status", "Afficher l'état global ou détaillé d'une tâche"),
+    ):
+        mp = maint_sub.add_parser(sub_name, help=sub_help)
+        if sub_name == "status":
+            mp.add_argument("task_id", nargs="?", default=None, help="Identifiant de tâche (optionnel)")
+        mp.add_argument("--state-dir", type=Path, default=None, help="Répertoire d'état alternatif")
+        mp.add_argument("--json", action="store_true", help="Sortie JSON")
+
+    m_run = maint_sub.add_parser("run", help="Exécuter une tâche de maintenance en mode oneshot")
+    m_run.add_argument("task_id", help="Identifiant de la tâche")
+    m_run.add_argument("--dry-run", action="store_true", help="Simuler (défaut pour cleanup)")
+    m_run.add_argument("--execute", action="store_true", help="Exécuter réellement (cleanup exige --confirm)")
+    m_run.add_argument("--confirm", action="store_true", help="Confirmer explicitement un nettoyage")
+    m_run.add_argument("--scheduled", action="store_true", help="Mode déclenchement par timer (exige double opt-in)")
+    m_run.add_argument("--trigger", default="manual", help="Origine de l'exécution (manual, timer)")
+    m_run.add_argument("--reset-breaker", action="store_true", help="Réarmer le disjoncteur avant exécution")
+    m_run.add_argument("--state-dir", type=Path, default=None, help="Répertoire d'état alternatif")
+    m_run.add_argument("--json", action="store_true", help="Sortie JSON")
+
+    m_en = maint_sub.add_parser("enable", help="Activer une tâche (cleanup exige --confirm et root)")
+    m_en.add_argument("task_id", help="Identifiant de la tâche")
+    m_en.add_argument("--confirm", action="store_true", help="Confirmer explicitement l'activation d'un nettoyage")
+    m_en.add_argument("--systemd", action="store_true", help="Installer et activer le timer systemd")
+    m_en.add_argument("--state-dir", type=Path, default=None, help="Répertoire d'état alternatif")
+    m_en.add_argument("--json", action="store_true", help="Sortie JSON")
+
+    m_dis = maint_sub.add_parser("disable", help="Désactiver une tâche (retire aussi le flag cleanup)")
+    m_dis.add_argument("task_id", help="Identifiant de la tâche")
+    m_dis.add_argument("--systemd", action="store_true", help="Désactiver le timer systemd")
+    m_dis.add_argument("--state-dir", type=Path, default=None, help="Répertoire d'état alternatif")
+    m_dis.add_argument("--json", action="store_true", help="Sortie JSON")
+
+    m_hist = maint_sub.add_parser("history", help="Consulter l'historique expurgé des exécutions")
+    m_hist.add_argument("--task", default=None, help="Filtrer par identifiant de tâche")
+    m_hist.add_argument("--limit", type=int, default=50, help="Nombre maximal d'entrées")
+    m_hist.add_argument("--state-dir", type=Path, default=None, help="Répertoire d'état alternatif")
+    m_hist.add_argument("--json", action="store_true", help="Sortie JSON")
+
+    m_render = maint_sub.add_parser("render-units", help="Générer les unités systemd .service/.timer")
+    m_render.add_argument("--task", default=None, help="Limiter à une tâche précise")
+    m_render.add_argument("--output-dir", type=Path, default=None, help="Écrire dans un répertoire cible")
+    m_render.add_argument("--state-dir", type=Path, default=None, help="Répertoire d'état alternatif")
+    m_render.add_argument("--json", action="store_true", help="Sortie JSON")
+
+    m_alerts = maint_sub.add_parser("alerts", help="Afficher ou évaluer les alertes locales L5.3")
+    m_alerts.add_argument("--evaluate", action="store_true", help="Évaluer les seuils disque, tâches et snapshots")
+    m_alerts.add_argument("--state-dir", type=Path, default=None, help="Répertoire d'état alternatif")
+    m_alerts.add_argument("--json", action="store_true", help="Sortie JSON")
+
+    m_rep = maint_sub.add_parser("report", help="Générer un rapport de maintenance JSON/HTML expurgé")
+    m_rep.add_argument("--format", choices=("json", "html", "both"), default="both", help="Format d'export")
+    m_rep.add_argument("--output", type=Path, default=None, help="Chemin de sortie (sans extension pour 'both')")
+    m_rep.add_argument("--state-dir", type=Path, default=None, help="Répertoire d'état alternatif")
+    m_rep.add_argument("--json", action="store_true", help="Sortie JSON")
+
+    maint_p.set_defaults(func=_cmd_maintenance)
+
     args = parser.parse_args(argv)
     if args.version:
         print(format_version_banner(args.rules))
@@ -812,6 +1143,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         or (args.command == "recommend" and args.execute)
+        or (
+            args.command == "maintenance"
+            and getattr(args, "maintenance_action", None) == "run"
+            and bool(getattr(args, "execute", False))
+        )
     ):
         try:
             assert_debian_trixie()
